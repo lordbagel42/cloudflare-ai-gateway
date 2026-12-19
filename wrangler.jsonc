@@ -46,17 +46,23 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["AuthStore", "StatsStore"] }
   ],
-  // Private model hosts are reached only through Workers VPC services, which
-  // the optiplex Cloudflare Tunnel carries to the LAN. Nothing is published.
-  //   rx550-llama: 192.168.0.223:8080 (Tower RX 550, llama.cpp router)
+  // Private model hosts are reached only through Workers VPC services carried
+  // by Cloudflare Tunnels. Nothing is published.
+  //   rx550-llama: 192.168.0.223:8080 via optiplex (Tower RX 550 router)
+  //   legion-glimmer: 127.0.0.1:8001 via laptop (LEGION, loopback only)
   "vpc_services": [
     {
       "binding": "RX550_VPC",
       "service_id": "01a29099-2a74-70c3-816a-228eaaa849b0",
       "remote": true
+    },
+    {
+      "binding": "LEGION_VPC",
+      "service_id": "01a290be-0ccf-7ab2-8e8a-06255dd8f40d",
+      "remote": true
     }
   ],
   "vars": {
-    "UPSTREAMS": "[{\"name\": \"rx550\", \"url\": \"http://rx550-llama:8080\", \"binding\": \"RX550_VPC\", \"default\": true, \"audio\": true}]"
+    "UPSTREAMS": "[{\"name\": \"rx550\", \"url\": \"http://rx550-llama:8080\", \"binding\": \"RX550_VPC\", \"default\": true, \"audio\": true}, {\"name\": \"legion\", \"url\": \"http://legion-glimmer:8001\", \"binding\": \"LEGION_VPC\"}]"
   }
 }

@@ -111,16 +111,19 @@ not apply.)
 
 ### Current deployment
 
-| Host                                     | Address              | VPC service                                          | Binding     | Serves                                                                                                                            |
-| ---------------------------------------- | -------------------- | ---------------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Tower RX 550 (LXC 223, llama.cpp router) | `192.168.0.223:8080` | `rx550-llama` `01a29099-2a74-70c3-816a-228eaaa849b0` | `RX550_VPC` | `julia-1`, `d1-omni-600m` (`/v1/systemone`), `qwen3-asr-0.6b` (`/v1/audio/transcriptions`), `qwen3-tts-0.6b` (`/v1/audio/speech`) |
+| Host                                        | Address              | VPC service                                             | Binding      | Serves                                                                                                                            |
+| ------------------------------------------- | -------------------- | ------------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| Tower RX 550 (LXC 223, llama.cpp router)    | `192.168.0.223:8080` | `rx550-llama` `01a29099-2a74-70c3-816a-228eaaa849b0`    | `RX550_VPC`  | `julia-1`, `d1-omni-600m` (`/v1/systemone`), `qwen3-asr-0.6b` (`/v1/audio/transcriptions`), `qwen3-tts-0.6b` (`/v1/audio/speech`) |
+| LEGION (`local-glimmer.service`, llama.cpp) | `127.0.0.1:8001`     | `legion-glimmer` `01a290be-0ccf-7ab2-8e8a-06255dd8f40d` | `LEGION_VPC` | `muse-glimmer-1.5-30b-uncensored`                                                                                                 |
 
-The VPC service rides the existing `optiplex` tunnel
+`rx550-llama` rides the existing `optiplex` tunnel
 (`a94c53ea-06e2-47ec-bfba-77bb0a5db5a6`), whose connector already runs on the
-LAN. It has no public hostname for this host; the Worker can reach only
-`192.168.0.223:8080`. To add the old laptop, create a VPC service for it on the
-same tunnel (or a tunnel on the laptop), add its binding and an `UPSTREAMS`
-entry, and redeploy.
+LAN; the Worker can reach only `192.168.0.223:8080` through it.
+`legion-glimmer` rides the `laptop` tunnel
+(`bbb4b7b2-db53-4f19-adb9-3ecd866a481c`), whose connector runs on LEGION, so
+Glimmer stays bound to loopback and is not reachable from the LAN. Neither host
+has a public hostname. To add another host, create a VPC service for it, add its
+binding and an `UPSTREAMS` entry, and redeploy.
 
 ### 2. Private tunnels and Workers VPC services
 
