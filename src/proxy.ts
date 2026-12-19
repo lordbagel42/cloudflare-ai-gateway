@@ -38,7 +38,8 @@ export type InferenceKind =
   | "responses"
   | "audio_transcription"
   | "audio_speech"
-  | "audio_translation";
+  | "audio_translation"
+  | "systemone";
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 96 * 1024 * 1024;

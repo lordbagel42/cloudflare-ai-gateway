@@ -664,6 +664,10 @@ add("post", "/v1/responses", ({ request }) =>
 add("post", "/v1/embeddings", ({ request }) =>
   handleJsonInference(appEnv(request), request, "/v1/embeddings", "embeddings"),
 );
+// llama.cpp router endpoint used by decision models (text, audio, and image files).
+add("post", "/v1/systemone", ({ request }) =>
+  handleJsonInference(appEnv(request), request, "/v1/systemone", "systemone"),
+);
 add("post", "/v1/audio/speech", ({ request }) =>
   handleJsonInference(
     appEnv(request),

@@ -432,6 +432,28 @@ export const openApiSpec = {
         },
       },
     },
+    "/v1/systemone": {
+      post: {
+        tags: ["Inference"],
+        summary: "llama.cpp systemone (decision models)",
+        description:
+          "Passes a llama.cpp router /v1/systemone request to the upstream that serves `model`. Audio and images go in `files` as data URLs.",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          required: ["model"],
+          properties: { model: { type: "string" }, files: { type: "array" } },
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": jsonResponse("Decision response", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
     "/v1/audio/transcriptions": {
       post: {
         tags: ["Inference"],
