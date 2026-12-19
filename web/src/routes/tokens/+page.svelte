@@ -193,7 +193,7 @@ function statusClass(status: TokenInfo["status"]): string {
   {/if}
 
   {#if created}
-    <div class="card" style="border-color: rgba(125,211,252,0.3)">
+    <div class="card" style="border-color: var(--border-strong)">
       <div class="card-header" style="margin-bottom:10px">
         <div>
           <div class="card-title">Token created: {created.tokenInfo.name}</div>

@@ -34,10 +34,10 @@ async function handleSignOut() {
 }
 
 const navItems = [
-  { href: "/", label: "Overview", icon: "overview" },
-  { href: "/tokens", label: "Tokens", icon: "tokens" },
-  { href: "/upstreams", label: "Upstreams", icon: "upstreams" },
-  { href: "/account", label: "Account", icon: "account" },
+  { href: "/", label: "Overview" },
+  { href: "/tokens", label: "Tokens" },
+  { href: "/upstreams", label: "Upstreams" },
+  { href: "/account", label: "Account" },
 ];
 </script>
 
@@ -56,59 +56,43 @@ const navItems = [
   </div>
 {:else}
   <div class="app-shell">
-    <aside class="sidebar">
-      <a class="brand" href="/">
-        <div class="brand-mark">
-          <Icon name="zap" size={16} />
-        </div>
-        <div class="brand-text">
+    <header class="topbar">
+      <div class="topbar-row">
+        <a class="brand" href="/">
+          <span class="brand-mark"><Icon name="zap" size={18} /></span>
           <span class="brand-title">AI Gateway</span>
-          <span class="brand-sub">ai.raygen.dev</span>
-        </div>
-      </a>
+        </a>
+        <span class="brand-slash" aria-hidden="true">/</span>
+        <span class="brand-sub">ai.raygen.dev</span>
 
-      <nav class="nav" aria-label="Main navigation">
-        <div class="nav-label">Gateway</div>
+        <div class="topbar-actions">
+          <a class="topbar-link hide-mobile" href="/docs" target="_blank" rel="noreferrer">Docs</a>
+          <a class="topbar-link hide-mobile" href="/openapi.json" target="_blank" rel="noreferrer">OpenAPI</a>
+          <button
+            class="topbar-link"
+            onclick={handleSignOut}
+            disabled={signingOut}
+            title="Sign out"
+          >
+            <Icon name="logout" size={15} />
+            <span class="hide-mobile">{signingOut ? "Signing out…" : "Sign out"}</span>
+          </button>
+          <span class="avatar" title={auth.user.email}></span>
+        </div>
+      </div>
+
+      <nav class="tabs" aria-label="Main navigation">
         {#each navItems as item}
           <a
-            class="nav-link"
+            class="tab"
             href={item.href}
             aria-current={pathname === item.href ? "page" : undefined}
           >
-            <Icon name={item.icon} size={16} />
-            {item.label}
+            <span>{item.label}</span>
           </a>
         {/each}
       </nav>
-
-      <div class="sidebar-footer">
-        <a href="/docs" target="_blank" rel="noreferrer">
-          <Icon name="docs" size={15} />
-          API reference
-          <span style="margin-left:auto;color:var(--text-faint)">↗</span>
-        </a>
-        <a href="/openapi.json" target="_blank" rel="noreferrer">
-          <Icon name="external" size={15} />
-          OpenAPI spec
-        </a>
-        <div class="divider" style="margin: 8px 0 4px"></div>
-        <div class="sidebar-user">
-          <span class="sidebar-user-email">{auth.user.email}</span>
-        </div>
-        <button
-          class="nav-link nav-button"
-          onclick={handleSignOut}
-          disabled={signingOut}
-        >
-          <Icon name="logout" size={15} />
-          {signingOut ? "Signing out…" : "Sign out"}
-        </button>
-        <div class="status-line">
-          <span class="dot"></span>
-          Gateway online
-        </div>
-      </div>
-    </aside>
+    </header>
 
     <main class="main">
       {@render children()}

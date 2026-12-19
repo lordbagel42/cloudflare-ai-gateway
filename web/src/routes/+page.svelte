@@ -285,13 +285,13 @@ function shareWidth(group: StatsGroup, max: number): string {
       <TrafficChart series={stats.series} bucketMs={stats.bucketMs} {metric} />
       <div class="chart-legend" style="margin-top:10px">
         {#if metric === "requests"}
-          <span class="legend-item"><span class="legend-swatch" style="background:rgba(56,189,248,0.7)"></span>Requests</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#fb7185"></span>Errors</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#0070f3"></span>Requests</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#ff6166"></span>Errors</span>
         {:else if metric === "tokens"}
-          <span class="legend-item"><span class="legend-swatch" style="background:rgba(125,211,252,0.45)"></span>Input tokens</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#a78bfa"></span>Output tokens</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#3e3e3e"></span>Input tokens</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#0070f3"></span>Output tokens</span>
         {:else}
-          <span class="legend-item"><span class="legend-swatch" style="background:#fbbf24"></span>Avg latency</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#f5a524"></span>Avg latency</span>
         {/if}
       </div>
     </div>
@@ -468,7 +468,7 @@ function shareWidth(group: StatsGroup, max: number): string {
             <input
               type="checkbox"
               bind:checked={autoRefresh}
-              style="accent-color:#38bdf8"
+              style="accent-color:#ededed"
             />
             Auto-refresh
           </label>

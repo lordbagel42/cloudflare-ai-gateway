@@ -203,8 +203,8 @@ const hoverLeft = $derived.by(() => {
     >
       <defs>
         <linearGradient id="latency-fill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.28" />
-          <stop offset="100%" stop-color="#fbbf24" stop-opacity="0.01" />
+          <stop offset="0%" stop-color="#f5a524" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="#f5a524" stop-opacity="0.01" />
         </linearGradient>
       </defs>
 
@@ -214,14 +214,14 @@ const hoverLeft = $derived.by(() => {
           x2={width - pad.right}
           y1={line.y}
           y2={line.y}
-          stroke="rgba(255,255,255,0.06)"
+          stroke="rgba(255,255,255,0.07)"
           stroke-width="1"
         />
         <text
           x={pad.left - 8}
           y={line.y + 3.5}
           text-anchor="end"
-          fill="#5f6b80"
+          fill="#707070"
           font-size="10"
           font-family="Geist Mono Variable, monospace"
         >
@@ -240,7 +240,7 @@ const hoverLeft = $derived.by(() => {
           x={tick.x}
           y={height - 8}
           text-anchor="middle"
-          fill="#5f6b80"
+          fill="#707070"
           font-size="10"
           font-family="Geist Mono Variable, monospace"
         >
@@ -253,7 +253,7 @@ const hoverLeft = $derived.by(() => {
         <path
           d={latencyLine}
           fill="none"
-          stroke="#fbbf24"
+          stroke="#f5a524"
           stroke-width="2"
           stroke-linejoin="round"
           stroke-linecap="round"
@@ -271,8 +271,8 @@ const hoverLeft = $derived.by(() => {
             cx={latencyHover.x}
             cy={latencyHover.y}
             r="4"
-            fill="#fbbf24"
-            stroke="#0b0e14"
+            fill="#f5a524"
+            stroke="#0a0a0a"
             stroke-width="2"
           />
         {/if}
@@ -287,8 +287,8 @@ const hoverLeft = $derived.by(() => {
                 height={bar.okHeight}
                 rx="2"
                 fill={bar.index === hoverIndex
-                  ? "#7dd3fc"
-                  : "rgba(56,189,248,0.62)"}
+                  ? "#52a8ff"
+                  : "#0070f3"}
               />
             {/if}
             {#if bar.errorHeight > 0}
@@ -298,7 +298,7 @@ const hoverLeft = $derived.by(() => {
                 width={bar.width}
                 height={bar.errorHeight}
                 rx="2"
-                fill="#fb7185"
+                fill="#ff6166"
               />
             {/if}
           {:else}
@@ -309,7 +309,7 @@ const hoverLeft = $derived.by(() => {
                 width={bar.width}
                 height={bar.inputHeight}
                 rx="2"
-                fill="rgba(125,211,252,0.34)"
+                fill="#3e3e3e"
               />
             {/if}
             {#if bar.outputHeight > 0}
@@ -320,8 +320,8 @@ const hoverLeft = $derived.by(() => {
                 height={bar.outputHeight}
                 rx="2"
                 fill={bar.index === hoverIndex
-                  ? "#a78bfa"
-                  : "rgba(167,139,250,0.8)"}
+                  ? "#52a8ff"
+                  : "#0070f3"}
               />
             {/if}
           {/if}

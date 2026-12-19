@@ -110,13 +110,7 @@ async function handlePasskeyLogin() {
 <div class="auth-shell">
   <div class="auth-card">
     <div class="auth-brand">
-      <div class="brand-mark">
-        <Icon name="zap" size={17} />
-      </div>
-      <div class="brand-text">
-        <span class="brand-title">AI Gateway</span>
-        <span class="brand-sub">ai.raygen.dev</span>
-      </div>
+      <Icon name="zap" size={32} />
     </div>
 
     {#if checking}
@@ -183,7 +177,7 @@ async function handlePasskeyLogin() {
         {/if}
         <button class="btn btn-primary" type="submit" disabled={loading}>
           {#if loading}
-            <div class="spinner" style="width:13px;height:13px;border-top-color:#07141f"></div>
+            <div class="spinner" style="width:13px;height:13px;border-top-color:#0a0a0a"></div>
           {/if}
           {needsSetup ? "Create account" : "Sign in"}
         </button>
