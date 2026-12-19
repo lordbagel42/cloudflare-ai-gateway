@@ -33,6 +33,27 @@ describe("usage extraction", () => {
     expect(result.model).toBe("qwen3-4b");
   });
 
+  it("reads input/output usage from llama.cpp router responses", () => {
+    // Shape returned by qwen3-asr on the llama.cpp router (/v1/audio/transcriptions).
+    const result = extractResponseJson(
+      {
+        type: "transcript.text.done",
+        text: "hello",
+        usage: {
+          type: "tokens",
+          input_tokens: 58,
+          output_tokens: 14,
+          total_tokens: 72,
+          input_tokens_details: { cached_tokens: 3 },
+        },
+      },
+      100,
+    );
+    expect(result.usage.inputTokens).toBe(58);
+    expect(result.usage.outputTokens).toBe(14);
+    expect(result.usage.cachedTokens).toBe(3);
+  });
+
   it("extracts audio duration from whisper-style responses", () => {
     const result = extractResponseJson(
       { text: "hello", segments: [{ start: 0, end: 2.5 }] },

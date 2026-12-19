@@ -89,14 +89,22 @@ function absorbUsage(
     json.usage && typeof json.usage === "object"
       ? (json.usage as Record<string, unknown>)
       : undefined;
-  const prompt = count(rawUsage?.prompt_tokens) ?? count(json.prompt_tokens);
+  // OpenAI chat uses prompt/completion; Responses, audio, and the llama.cpp
+  // router's /v1/systemone use input/output.
+  const prompt =
+    count(rawUsage?.prompt_tokens) ??
+    count(rawUsage?.input_tokens) ??
+    count(json.prompt_tokens);
   const completion =
-    count(rawUsage?.completion_tokens) ?? count(json.completion_tokens);
+    count(rawUsage?.completion_tokens) ??
+    count(rawUsage?.output_tokens) ??
+    count(json.completion_tokens);
   const total = count(rawUsage?.total_tokens) ?? count(json.total_tokens);
+  const rawDetails =
+    rawUsage?.prompt_tokens_details ?? rawUsage?.input_tokens_details;
   const details =
-    rawUsage?.prompt_tokens_details &&
-    typeof rawUsage.prompt_tokens_details === "object"
-      ? (rawUsage.prompt_tokens_details as Record<string, unknown>)
+    rawDetails && typeof rawDetails === "object"
+      ? (rawDetails as Record<string, unknown>)
       : undefined;
   const cached =
     count(details?.cached_tokens) ?? count(rawUsage?.cached_tokens);
