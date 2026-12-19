@@ -28,7 +28,8 @@ import { HttpError } from "./http";
 
 const encoder = new TextEncoder();
 export const SESSION_COOKIE = "gw_session";
-const PASSWORD_ITERATIONS = 210_000;
+// Workers caps PBKDF2 at 100,000 iterations; higher counts throw NotSupportedError.
+const PASSWORD_ITERATIONS = 100_000;
 const SESSION_TTL_DAYS = 30;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 10;

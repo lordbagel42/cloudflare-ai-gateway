@@ -44,7 +44,7 @@ OpenAPI docs, SQLite Durable Objects, and Workers Analytics Engine.
   wildcards) or live `/v1/models` discovery; unknown models fall back to the
   default upstream, and audio requests fall back to the first `audio: true`
   upstream.
-- **Auth**: email/password (PBKDF2-SHA256, 210k iterations) and passkeys
+- **Auth**: email/password (PBKDF2-SHA256, 100k iterations, the Workers maximum) and passkeys
   (WebAuthn) with a signed-in session cookie. The first-run setup flow creates
   the single owner account and requires the `SETUP_TOKEN` secret, so nobody
   can claim a fresh deployment before you do.

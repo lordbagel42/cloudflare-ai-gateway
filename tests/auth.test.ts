@@ -12,7 +12,7 @@ import { HttpError } from "../src/http";
 describe("password hashing", () => {
   it("verifies the correct password and rejects wrong ones", async () => {
     const hash = await hashPassword("correct-horse-battery");
-    expect(hash.startsWith("pbkdf2-sha256$210000$")).toBe(true);
+    expect(hash.startsWith("pbkdf2-sha256$100000$")).toBe(true);
     expect(await verifyPassword("correct-horse-battery", hash)).toBe(true);
     expect(await verifyPassword("wrong-password", hash)).toBe(false);
   });
