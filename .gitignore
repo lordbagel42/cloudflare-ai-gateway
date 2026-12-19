@@ -1,0 +1,10 @@
+dist/
+node_modules/
+.wrangler/
+.dev.vars
+web/node_modules/
+web/build/
+web/.svelte-kit/
+worker-configuration.d.ts
+.DS_Store
+*.log

@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local development. Never commit .dev.vars.
+# Optional local overrides:
+# UPSTREAMS=[{"name":"laptop","url":"http://127.0.0.1:8080","default":true},{"name":"rx550","url":"http://127.0.0.1:8081","audio":true}]
+# RP_ID=localhost
+# RP_ORIGIN=http://localhost:8787
+# MAX_SHORT_LIVED_TTL_SECONDS=86400

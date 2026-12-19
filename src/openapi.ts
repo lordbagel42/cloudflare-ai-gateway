@@ -1,0 +1,1178 @@
+const errorSchema = {
+  type: "object",
+  properties: {
+    error: {
+      type: "object",
+      properties: {
+        message: { type: "string" },
+        type: { type: "string" },
+        code: { type: "string" },
+      },
+      required: ["message"],
+    },
+  },
+  required: ["error"],
+};
+
+const errorResponse = {
+  description: "Error response",
+  content: {
+    "application/json": { schema: { $ref: "#/components/schemas/Error" } },
+  },
+};
+
+const jsonBody = (schema: unknown) => ({
+  required: true,
+  content: { "application/json": { schema } },
+});
+
+const jsonResponse = (description: string, schema: unknown) => ({
+  description,
+  content: { "application/json": { schema } },
+});
+
+const inferenceSecurity = [{ bearerAuth: [] }, { apiKeyAuth: [] }];
+
+const sessionSecurity = [{ cookieAuth: [] }];
+
+export const openApiSpec = {
+  openapi: "3.1.0",
+  info: {
+    title: "AI Gateway",
+    version: "0.1.0",
+    description:
+      "OpenAI-compatible AI gateway for private llama.cpp and audio upstreams, reached through Cloudflare Workers VPC. Includes native llama.cpp passthrough routes, passkey + password auth, token management, short-lived tokens, and request analytics.",
+  },
+  servers: [{ url: "/", description: "Current gateway origin" }],
+  tags: [
+    {
+      name: "Inference",
+      description: "OpenAI-compatible inference and audio endpoints",
+    },
+    { name: "Models", description: "Model discovery across upstreams" },
+    {
+      name: "Native",
+      description:
+        "Native llama.cpp routes, routed to the default or requested upstream",
+    },
+    {
+      name: "Auth",
+      description: "Session, password, and passkey authentication",
+    },
+    {
+      name: "Tokens",
+      description: "API token management and short-lived token minting",
+    },
+    { name: "Analytics", description: "Request logs and usage analytics" },
+    { name: "Upstreams", description: "Configured upstream health and models" },
+    { name: "System", description: "Gateway health and documentation" },
+  ],
+  components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: "http",
+        scheme: "bearer",
+        description: "API token: Authorization: Bearer gw_...",
+      },
+      apiKeyAuth: {
+        type: "apiKey",
+        in: "header",
+        name: "x-api-key",
+        description: "API token in x-api-key",
+      },
+      cookieAuth: {
+        type: "apiKey",
+        in: "cookie",
+        name: "gw_session",
+        description: "Dashboard session cookie",
+      },
+    },
+    schemas: {
+      Error: errorSchema,
+      Usage: {
+        type: "object",
+        properties: {
+          prompt_tokens: { type: "integer" },
+          completion_tokens: { type: "integer" },
+          total_tokens: { type: "integer" },
+        },
+      },
+      Model: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          object: { type: "string", const: "model" },
+          created: { type: "integer" },
+          owned_by: { type: "string" },
+          upstream: { type: "string" },
+        },
+        required: ["id", "object", "owned_by", "upstream"],
+      },
+      ModelList: {
+        type: "object",
+        properties: {
+          object: { type: "string", const: "list" },
+          data: {
+            type: "array",
+            items: { $ref: "#/components/schemas/Model" },
+          },
+        },
+        required: ["object", "data"],
+      },
+      ChatCompletionRequest: {
+        type: "object",
+        description:
+          "OpenAI-compatible chat completion request. Extra llama.cpp parameters are forwarded untouched.",
+        properties: {
+          model: {
+            type: "string",
+            description: "Model ID; routed to the upstream that owns it",
+          },
+          messages: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          stream: { type: "boolean", default: false },
+          temperature: { type: "number" },
+          max_tokens: { type: "integer" },
+          tools: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+        },
+        required: ["messages"],
+        additionalProperties: true,
+      },
+      Token: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          name: { type: "string" },
+          prefix: { type: "string" },
+          createdAt: { type: "integer" },
+          expiresAt: { type: ["integer", "null"] },
+          revokedAt: { type: ["integer", "null"] },
+          lastUsedAt: { type: ["integer", "null"] },
+          kind: { type: "string" },
+          status: { type: "string", enum: ["active", "expired", "revoked"] },
+        },
+      },
+      TokenCreated: {
+        type: "object",
+        properties: {
+          token: { type: "string", description: "Shown once at creation" },
+          tokenInfo: { $ref: "#/components/schemas/Token" },
+        },
+        required: ["token", "tokenInfo"],
+      },
+      Passkey: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          credentialId: { type: "string" },
+          name: { type: "string" },
+          transports: { type: "array", items: { type: "string" } },
+          createdAt: { type: "integer" },
+          lastUsedAt: { type: ["integer", "null"] },
+        },
+      },
+      User: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          email: { type: "string", format: "email" },
+          createdAt: { type: "integer" },
+        },
+      },
+      StatsSummary: {
+        type: "object",
+        properties: {
+          requests: { type: "integer" },
+          errors: { type: "integer" },
+          errorRate: { type: "number" },
+          inputTokens: { type: "integer" },
+          outputTokens: { type: "integer" },
+          totalTokens: { type: "integer" },
+          avgMs: { type: "number" },
+          p50Ms: { type: "number" },
+          p95Ms: { type: "number" },
+          avgTtftMs: { type: "number" },
+          p50TtftMs: { type: "number" },
+          p95TtftMs: { type: "number" },
+          avgTokensPerSec: { type: "number" },
+          requestBytes: { type: "integer" },
+          responseBytes: { type: "integer" },
+          audioSeconds: { type: "number" },
+        },
+      },
+      StatsResponse: {
+        type: "object",
+        properties: {
+          range: { type: "string" },
+          since: { type: "integer" },
+          until: { type: "integer" },
+          bucketMs: { type: "integer" },
+          generatedAt: { type: "integer" },
+          summary: { $ref: "#/components/schemas/StatsSummary" },
+          series: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          models: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          keys: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          upstreams: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          endpoints: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          statuses: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          recent: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+        },
+      },
+      UpstreamStatus: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          url: { type: "string" },
+          binding: { type: "string" },
+          bindingConfigured: { type: "boolean" },
+          default: { type: "boolean" },
+          audio: { type: "boolean" },
+          models: { type: "array", items: { type: "string" } },
+          discoveredModels: { type: "array", items: { type: "string" } },
+          health: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              status: { type: "integer" },
+              latencyMs: { type: "integer" },
+              body: { type: "string" },
+              error: { type: "string" },
+            },
+          },
+        },
+      },
+    },
+  },
+  security: [],
+  paths: {
+    "/healthz": {
+      get: {
+        tags: ["System"],
+        summary: "Gateway health",
+        responses: {
+          "200": jsonResponse("Gateway is up", {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              service: { type: "string" },
+              time: { type: "integer" },
+            },
+          }),
+        },
+      },
+    },
+    "/health": {
+      get: {
+        tags: ["Native", "System"],
+        summary: "llama.cpp /health passthrough",
+        description:
+          "Unauthenticated passthrough to the default upstream's /health endpoint. Use ?upstream=<name> to check another upstream.",
+        parameters: [
+          { name: "upstream", in: "query", schema: { type: "string" } },
+        ],
+        responses: {
+          "200": { description: "Upstream health response" },
+          "503": { description: "Upstream is loading or unavailable" },
+        },
+      },
+    },
+    "/openapi.json": {
+      get: {
+        tags: ["System"],
+        summary: "OpenAPI 3.1 specification",
+        responses: {
+          "200": jsonResponse("OpenAPI document", { type: "object" }),
+        },
+      },
+    },
+    "/docs": {
+      get: {
+        tags: ["System"],
+        summary: "Scalar API reference",
+        responses: { "200": { description: "HTML documentation" } },
+      },
+    },
+    "/v1/models": {
+      get: {
+        tags: ["Models"],
+        summary: "List models across all upstreams",
+        security: inferenceSecurity,
+        responses: {
+          "200": jsonResponse("Model list", {
+            $ref: "#/components/schemas/ModelList",
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/v1/models/{id}": {
+      get: {
+        tags: ["Models"],
+        summary: "Get one model",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Model", { $ref: "#/components/schemas/Model" }),
+          "404": errorResponse,
+        },
+      },
+    },
+    "/v1/chat/completions": {
+      post: {
+        tags: ["Inference"],
+        summary: "Chat completions (streaming and non-streaming)",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          $ref: "#/components/schemas/ChatCompletionRequest",
+        }),
+        responses: {
+          "200": {
+            description: "OpenAI-compatible completion or SSE stream",
+            content: {
+              "application/json": {
+                schema: { type: "object", additionalProperties: true },
+              },
+              "text/event-stream": { schema: { type: "string" } },
+            },
+          },
+          "401": errorResponse,
+          "502": errorResponse,
+        },
+      },
+    },
+    "/v1/completions": {
+      post: {
+        tags: ["Inference"],
+        summary: "Text completions (streaming and non-streaming)",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            model: { type: "string" },
+            prompt: { type: "string" },
+            stream: { type: "boolean" },
+          },
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": { description: "Completion response or SSE stream" },
+          "401": errorResponse,
+        },
+      },
+    },
+    "/v1/responses": {
+      post: {
+        tags: ["Inference"],
+        summary: "OpenAI Responses API passthrough",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            model: { type: "string" },
+            input: {},
+            stream: { type: "boolean" },
+          },
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": { description: "Responses API result or stream" },
+          "401": errorResponse,
+        },
+      },
+    },
+    "/v1/embeddings": {
+      post: {
+        tags: ["Inference"],
+        summary: "Embeddings",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: { model: { type: "string" }, input: {} },
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": jsonResponse("Embedding response", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/v1/audio/transcriptions": {
+      post: {
+        tags: ["Inference"],
+        summary: "Speech-to-text transcription",
+        description:
+          "Forwards multipart audio to the upstream matching the model (or the audio fallback upstream).",
+        security: inferenceSecurity,
+        requestBody: {
+          required: true,
+          content: {
+            "multipart/form-data": {
+              schema: {
+                type: "object",
+                properties: {
+                  file: { type: "string", format: "binary" },
+                  model: { type: "string" },
+                  language: { type: "string" },
+                  response_format: { type: "string" },
+                  prompt: { type: "string" },
+                },
+                required: ["file"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": jsonResponse("Transcription", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/v1/audio/translations": {
+      post: {
+        tags: ["Inference"],
+        summary: "Speech translation",
+        security: inferenceSecurity,
+        requestBody: {
+          required: true,
+          content: {
+            "multipart/form-data": {
+              schema: {
+                type: "object",
+                properties: {
+                  file: { type: "string", format: "binary" },
+                  model: { type: "string" },
+                },
+                required: ["file"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": jsonResponse("Translation", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/v1/audio/speech": {
+      post: {
+        tags: ["Inference"],
+        summary: "Text-to-speech",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            model: { type: "string" },
+            input: { type: "string" },
+            voice: { type: "string" },
+            response_format: { type: "string" },
+          },
+          required: ["input"],
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": {
+            description: "Audio bytes",
+            content: {
+              "audio/mpeg": { schema: { type: "string", format: "binary" } },
+              "audio/wav": { schema: { type: "string", format: "binary" } },
+            },
+          },
+          "401": errorResponse,
+        },
+      },
+    },
+    "/props": {
+      get: {
+        tags: ["Native"],
+        summary: "llama.cpp /props",
+        security: inferenceSecurity,
+        parameters: [
+          { name: "upstream", in: "query", schema: { type: "string" } },
+        ],
+        responses: {
+          "200": jsonResponse("Server properties", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/slots": {
+      get: {
+        tags: ["Native"],
+        summary: "llama.cpp /slots",
+        security: inferenceSecurity,
+        parameters: [
+          { name: "upstream", in: "query", schema: { type: "string" } },
+        ],
+        responses: {
+          "200": jsonResponse("Slots", {
+            type: "array",
+            items: { type: "object" },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/slots/{id}": {
+      get: {
+        tags: ["Native"],
+        summary: "Inspect a llama.cpp slot",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "integer" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Slot", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+      post: {
+        tags: ["Native"],
+        summary: "Modify a llama.cpp slot (save/restore/erase)",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "integer" },
+          },
+        ],
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Slot action result", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/metrics": {
+      get: {
+        tags: ["Native"],
+        summary: "llama.cpp Prometheus metrics",
+        security: inferenceSecurity,
+        responses: {
+          "200": { description: "Prometheus text metrics" },
+          "401": errorResponse,
+        },
+      },
+    },
+    "/tokenize": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /tokenize",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: { content: { type: "string" } },
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": jsonResponse("Token list", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/detokenize": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /detokenize",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: { tokens: { type: "array", items: { type: "integer" } } },
+          additionalProperties: true,
+        }),
+        responses: {
+          "200": jsonResponse("Detokenized text", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/embedding": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /embedding",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Embedding", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/completion": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /completion",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": { description: "Completion or stream" },
+          "401": errorResponse,
+        },
+      },
+    },
+    "/infill": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /infill",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Infill result", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/rerank": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /rerank",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Rerank result", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/embeddings": {
+      post: {
+        tags: ["Native"],
+        summary: "llama.cpp /embeddings",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Embeddings", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/inference": {
+      post: {
+        tags: ["Native"],
+        summary: "whisper.cpp /inference passthrough",
+        description:
+          "Multipart audio inference for whisper.cpp servers; routed to the default upstream or ?upstream=<name>.",
+        security: inferenceSecurity,
+        requestBody: {
+          required: true,
+          content: {
+            "multipart/form-data": {
+              schema: {
+                type: "object",
+                properties: {
+                  file: { type: "string", format: "binary" },
+                  model: { type: "string" },
+                },
+                required: ["file"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": jsonResponse("Inference result", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/load": {
+      post: {
+        tags: ["Native"],
+        summary: "whisper.cpp /load passthrough",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Load result", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/upstreams/{name}/{path}": {
+      get: {
+        tags: ["Native"],
+        summary: "Native passthrough to a named upstream",
+        description:
+          "Forwards any GET path to the named upstream (for example /upstreams/rx550/health).",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "name",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+          {
+            name: "path",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": { description: "Upstream response" },
+          "401": errorResponse,
+          "404": errorResponse,
+        },
+      },
+      post: {
+        tags: ["Native"],
+        summary: "Native POST passthrough to a named upstream",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "name",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+          {
+            name: "path",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": { description: "Upstream response" },
+          "401": errorResponse,
+          "404": errorResponse,
+        },
+      },
+    },
+    "/api/auth/status": {
+      get: {
+        tags: ["Auth"],
+        summary: "Auth state and first-run setup check",
+        responses: {
+          "200": jsonResponse("Status", {
+            type: "object",
+            properties: {
+              needsSetup: { type: "boolean" },
+              authenticated: { type: "boolean" },
+              user: { $ref: "#/components/schemas/User" },
+            },
+          }),
+        },
+      },
+    },
+    "/api/auth/setup": {
+      post: {
+        tags: ["Auth"],
+        summary: "Create the first account",
+        description: "Only allowed while no users exist.",
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            email: { type: "string", format: "email" },
+            password: { type: "string", minLength: 8 },
+          },
+          required: ["email", "password"],
+        }),
+        responses: {
+          "201": jsonResponse("Account created and signed in", {
+            type: "object",
+            properties: { user: { $ref: "#/components/schemas/User" } },
+          }),
+          "409": errorResponse,
+        },
+      },
+    },
+    "/api/auth/login": {
+      post: {
+        tags: ["Auth"],
+        summary: "Email and password login",
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            email: { type: "string" },
+            password: { type: "string" },
+          },
+          required: ["email", "password"],
+        }),
+        responses: {
+          "200": jsonResponse("Signed in", {
+            type: "object",
+            properties: { user: { $ref: "#/components/schemas/User" } },
+          }),
+          "401": errorResponse,
+          "429": errorResponse,
+        },
+      },
+    },
+    "/api/auth/logout": {
+      post: {
+        tags: ["Auth"],
+        summary: "Sign out",
+        security: sessionSecurity,
+        responses: { "204": { description: "Signed out" } },
+      },
+    },
+    "/api/auth/me": {
+      get: {
+        tags: ["Auth"],
+        summary: "Current user",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Current user", {
+            type: "object",
+            properties: { user: { $ref: "#/components/schemas/User" } },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/auth/password": {
+      post: {
+        tags: ["Auth"],
+        summary: "Change password",
+        security: sessionSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            currentPassword: { type: "string" },
+            newPassword: { type: "string", minLength: 8 },
+          },
+          required: ["currentPassword", "newPassword"],
+        }),
+        responses: {
+          "200": jsonResponse("Password changed", { type: "object" }),
+          "400": errorResponse,
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/auth/passkeys": {
+      get: {
+        tags: ["Auth"],
+        summary: "List registered passkeys",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Passkeys", {
+            type: "object",
+            properties: {
+              passkeys: {
+                type: "array",
+                items: { $ref: "#/components/schemas/Passkey" },
+              },
+            },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/auth/passkeys/register/options": {
+      post: {
+        tags: ["Auth"],
+        summary: "Begin passkey registration",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("WebAuthn registration options", {
+            type: "object",
+            properties: {
+              challengeId: { type: "string" },
+              options: { type: "object" },
+            },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/auth/passkeys/register/verify": {
+      post: {
+        tags: ["Auth"],
+        summary: "Finish passkey registration",
+        security: sessionSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            challengeId: { type: "string" },
+            response: { type: "object" },
+            name: { type: "string" },
+          },
+          required: ["challengeId", "response"],
+        }),
+        responses: {
+          "201": jsonResponse("Registered passkey", {
+            type: "object",
+            properties: { passkey: { $ref: "#/components/schemas/Passkey" } },
+          }),
+          "400": errorResponse,
+        },
+      },
+    },
+    "/api/auth/passkeys/login/options": {
+      post: {
+        tags: ["Auth"],
+        summary: "Begin passkey login",
+        requestBody: jsonBody({
+          type: "object",
+          properties: { email: { type: "string" } },
+        }),
+        responses: {
+          "200": jsonResponse("WebAuthn authentication options", {
+            type: "object",
+            properties: {
+              challengeId: { type: "string" },
+              options: { type: "object" },
+            },
+          }),
+        },
+      },
+    },
+    "/api/auth/passkeys/login/verify": {
+      post: {
+        tags: ["Auth"],
+        summary: "Finish passkey login",
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            challengeId: { type: "string" },
+            response: { type: "object" },
+          },
+          required: ["challengeId", "response"],
+        }),
+        responses: {
+          "200": jsonResponse("Signed in", {
+            type: "object",
+            properties: { user: { $ref: "#/components/schemas/User" } },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/auth/passkeys/{id}": {
+      delete: {
+        tags: ["Auth"],
+        summary: "Delete a passkey",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: { "204": { description: "Deleted" }, "401": errorResponse },
+      },
+    },
+    "/api/tokens": {
+      get: {
+        tags: ["Tokens"],
+        summary: "List API tokens",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Tokens", {
+            type: "object",
+            properties: {
+              tokens: {
+                type: "array",
+                items: { $ref: "#/components/schemas/Token" },
+              },
+            },
+          }),
+          "401": errorResponse,
+        },
+      },
+      post: {
+        tags: ["Tokens"],
+        summary: "Create an API token",
+        security: sessionSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            expiresInSeconds: {
+              type: ["integer", "null"],
+              description: "Omit or null for no expiry",
+            },
+          },
+          required: ["name"],
+        }),
+        responses: {
+          "201": jsonResponse("Created token (secret shown once)", {
+            $ref: "#/components/schemas/TokenCreated",
+          }),
+          "400": errorResponse,
+        },
+      },
+    },
+    "/api/tokens/{id}": {
+      patch: {
+        tags: ["Tokens"],
+        summary: "Rename or revoke a token",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            revoked: { type: "boolean" },
+          },
+        }),
+        responses: {
+          "200": jsonResponse("Updated token", {
+            type: "object",
+            properties: { token: { $ref: "#/components/schemas/Token" } },
+          }),
+          "404": errorResponse,
+        },
+      },
+      delete: {
+        tags: ["Tokens"],
+        summary: "Delete a token",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: { "204": { description: "Deleted" }, "404": errorResponse },
+      },
+    },
+    "/api/tokens/short-lived": {
+      post: {
+        tags: ["Tokens"],
+        summary: "Mint a short-lived token",
+        description:
+          "Authenticate with a dashboard session or an existing standard API token. The minted token expires after ttlSeconds (default 3600, capped by MAX_SHORT_LIVED_TTL_SECONDS). Short-lived tokens cannot mint further tokens.",
+        security: [{ cookieAuth: [] }, ...inferenceSecurity],
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            ttlSeconds: { type: "integer", minimum: 30, default: 3600 },
+          },
+        }),
+        responses: {
+          "201": jsonResponse("Short-lived token", {
+            type: "object",
+            properties: {
+              token: { type: "string" },
+              expiresAt: { type: "integer" },
+              tokenInfo: { $ref: "#/components/schemas/Token" },
+            },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/stats": {
+      get: {
+        tags: ["Analytics"],
+        summary: "Usage and request analytics",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "range",
+            in: "query",
+            schema: {
+              type: "string",
+              enum: ["24h", "7d", "30d", "all"],
+              default: "24h",
+            },
+          },
+          { name: "keyId", in: "query", schema: { type: "string" } },
+          { name: "model", in: "query", schema: { type: "string" } },
+          {
+            name: "limit",
+            in: "query",
+            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Analytics", {
+            $ref: "#/components/schemas/StatsResponse",
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/upstreams": {
+      get: {
+        tags: ["Upstreams"],
+        summary: "Upstream health and models",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Upstreams", {
+            type: "object",
+            properties: {
+              upstreams: {
+                type: "array",
+                items: { $ref: "#/components/schemas/UpstreamStatus" },
+              },
+            },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+  },
+};

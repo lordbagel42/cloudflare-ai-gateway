@@ -1,0 +1,372 @@
+# cloudflare-ai-gateway
+
+A fast, private AI gateway on Cloudflare Workers at `ai.raygen.dev`. It fronts
+llama.cpp and audio model servers running on your own machines (the old laptop
+and the RX 550 box) without exposing them to the public internet. Model hosts
+only make outbound Cloudflare Tunnel connections; the Worker reaches them
+through Workers VPC service bindings.
+
+Built with Elysia 2 (AOT-compiled routes), a SvelteKit dashboard, Scalar
+OpenAPI docs, D1, Durable Objects, and Workers Analytics Engine.
+
+```diagram
+┌──────────────┐  Bearer token   ┌─────────────────────────────┐
+│ SDK / curl / │ ──────────────▶ │  ai.raygen.dev (Worker)     │
+│ web UI       │ ◀────────────── │  Elysia 2 + Svelte UI       │
+└──────────────┘   SSE / JSON    │  D1: users, passkeys, tokens│
+                                 │  DO: request analytics      │
+                                 └──────────────┬──────────────┘
+                                                │ Workers VPC binding
+                                                │ (private, no public DNS)
+                                  ┌─────────────▼─────────────┐
+                                  │  Cloudflare Tunnel        │
+                                  │  (outbound cloudflared)   │
+                                  └──────┬─────────────┬──────┘
+                          ┌──────────────▼──┐   ┌──────▼───────────────┐
+                          │ laptop llama.cpp│   │ RX 550 decision +    │
+                          │ :8080           │   │ audio model servers  │
+                          └─────────────────┘   └──────────────────────┘
+```
+
+## Features
+
+- **OpenAI-compatible API**: `/v1/chat/completions` (streaming and JSON),
+  `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`,
+  `/v1/models/{id}`, `/v1/audio/transcriptions`, `/v1/audio/translations`, and
+  `/v1/audio/speech`.
+- **Native llama.cpp and whisper.cpp passthrough**: `/health`, `/props`,
+  `/slots`, `/slots/{id}`, `/metrics`, `/tokenize`, `/detokenize`, `/embedding`,
+  `/embeddings`, `/completion`, `/infill`, `/rerank`, `/inference`, `/load`,
+  and arbitrary `/upstreams/{name}/{path}`. Use `?upstream=<name>` or
+  `x-gateway-upstream` to pick an upstream.
+- **Multiple private upstreams**: laptop, RX 550 decision model, and any number
+  of RX 550 audio servers. Model IDs route by configured patterns (`*`
+  wildcards) or live `/v1/models` discovery; unknown models fall back to the
+  default upstream, and audio requests fall back to the first `audio: true`
+  upstream.
+- **Auth**: email/password (PBKDF2-SHA256, 210k iterations) and passkeys
+  (WebAuthn) with a signed-in session cookie. The first-run setup flow creates
+  the single owner account.
+- **Token control UI**: create/rename/revoke/delete API tokens, inspect last
+  use and expiry, and mint short-lived tokens (`kind: "short_lived"`) from the
+  dashboard or API.
+- **Short-lived token API**: `POST /api/tokens/short-lived` accepts a dashboard
+  session or any active standard API token. Short-lived tokens cannot mint
+  further tokens and are capped by `MAX_SHORT_LIVED_TTL_SECONDS` (default 86400).
+- **Analytics**: per-request metadata in a SQLite Durable Object and Workers
+  Analytics Engine (status, latency, TTFT, tokens, tokens/sec, cached tokens,
+  audio seconds, upstream, model, token, endpoint, errors). Prompt and
+  completion content are never stored or logged.
+- **Scalar API reference**: `/docs` with the OpenAPI 3.1 spec at
+  `/openapi.json`.
+- **Speed**: Elysia 2 routes are AOT-compiled at build time with the
+  `workerd` target, SSE streams pass through without buffering, JSON responses
+  are parsed once for metering, and health/model discovery/stat aggregates use
+  in-memory caches.
+
+## Local development
+
+Requires Node 22+, Bun (for the Elysia AOT build plugin), and pnpm.
+
+```sh
+pnpm install
+cp .dev.vars.example .dev.vars
+# Point UPSTREAMS in .dev.vars at local llama.cpp servers (or the mock below).
+pnpm dev
+```
+
+`pnpm dev` builds the SvelteKit UI, builds the Worker with Elysia's AOT plugin
+(`dist/worker.js`), and starts `wrangler dev` on `http://localhost:8787` using
+local D1/Durable Object/Analytics Engine state.
+
+A mock upstream that implements the llama.cpp, whisper, and TTS endpoints is in
+`.amp/in/orb-backup/mock-upstream.mjs` (not committed):
+
+```sh
+MOCK_NAME=laptop MOCK_PORT=8090 bun .amp/in/orb-backup/mock-upstream.mjs &
+MOCK_NAME=rx550  MOCK_PORT=8091 bun .amp/in/orb-backup/mock-upstream.mjs &
+```
+
+Use `.dev.vars` for local overrides:
+
+```sh
+UPSTREAMS=[{"name":"laptop","url":"http://127.0.0.1:8090","default":true},{"name":"rx550","url":"http://127.0.0.1:8091","audio":true}]
+RP_ID=localhost
+RP_ORIGIN=http://localhost:8787
+```
+
+Checks: `pnpm check` runs Biome, `tsc --noEmit`, `svelte-check`, and Vitest.
+
+## Production setup
+
+### 1. D1 database
+
+```sh
+pnpm exec wrangler d1 create ai-gateway
+```
+
+Copy the returned `database_id` into `wrangler.jsonc` (replace
+`replace-with-your-d1-id`). Tables are created automatically on the first
+request; no manual migration is required.
+
+### 2. Private tunnels and Workers VPC services
+
+Keep `llama-server`, `whisper-server`, and any TTS server bound to localhost or
+the LAN. Do not port-forward them or create public DNS records for them.
+
+1. Create a Cloudflare Tunnel in the Workers VPC dashboard (or with the
+   Cloudflare CLI) and install `cloudflared` on a machine that can reach the
+   model hosts. `cloudflared` only needs outbound connectivity.
+2. Create one VPC Service per host and port. For example:
+
+```sh
+# Laptop llama.cpp on port 8080 (tunnel and llama-server on the same machine)
+pnpm exec wrangler vpc service create llama-laptop \
+  --type http --tunnel-id <TUNNEL_ID> --hostname 127.0.0.1 --http-port 8080
+
+# RX 550 decision model on port 8080
+pnpm exec wrangler vpc service create rx550-decision \
+  --type http --tunnel-id <TUNNEL_ID> --hostname 192.168.0.50 --http-port 8080
+
+# RX 550 whisper.cpp server on port 8081
+pnpm exec wrangler vpc service create rx550-whisper \
+  --type http --tunnel-id <TUNNEL_ID> --hostname 192.168.0.50 --http-port 8081
+
+# RX 550 TTS server on port 8082 (OpenAI-compatible /v1/audio/speech)
+pnpm exec wrangler vpc service create rx550-tts \
+  --type http --tunnel-id <TUNNEL_ID> --hostname 192.168.0.50 --http-port 8082
+```
+
+3. Bind the services to the Worker in `wrangler.jsonc`:
+
+```jsonc
+"vpc_services": [
+  { "binding": "LLAMA_VPC", "service_id": "<llama-laptop-service-id>", "remote": true },
+  { "binding": "RX550_VPC", "service_id": "<rx550-decision-service-id>", "remote": true },
+  { "binding": "RX550_WHISPER_VPC", "service_id": "<rx550-whisper-service-id>", "remote": true },
+  { "binding": "RX550_TTS_VPC", "service_id": "<rx550-tts-service-id>", "remote": true }
+]
+```
+
+`remote: true` lets local `wrangler dev` use the deployed VPC bindings too.
+
+### 3. Configure upstreams
+
+`UPSTREAMS` in `wrangler.jsonc` is a JSON array. Each entry has:
+
+| Field     | Meaning                                                                         |
+| --------- | ------------------------------------------------------------------------------- |
+| `name`    | Upstream id used in `/upstreams/<name>/...` and `?upstream=`                    |
+| `url`     | Absolute base URL; with a VPC binding only the path and `Host`/SNI come from it |
+| `binding` | Workers VPC binding name (e.g. `RX550_VPC`); omit only for direct local URLs    |
+| `default` | Default route for models that do not match; first upstream defaults if none set |
+| `audio`   | Preferred fallback for audio endpoints when the model is unknown                |
+| `models`  | Optional model ID patterns (`*` wildcards), checked before live discovery       |
+| `headers` | Optional extra request headers for the upstream                                 |
+
+Example with the laptop, RX 550 decision model, and separate RX 550 audio
+servers:
+
+```json
+[
+  {
+    "name": "laptop",
+    "url": "http://llama-laptop:8080",
+    "binding": "LLAMA_VPC",
+    "default": true
+  },
+  {
+    "name": "rx550",
+    "url": "http://rx550-decision:8080",
+    "binding": "RX550_VPC",
+    "models": ["decision-*"]
+  },
+  {
+    "name": "rx550-whisper",
+    "url": "http://rx550-whisper:8081",
+    "binding": "RX550_WHISPER_VPC",
+    "models": ["whisper-*"],
+    "audio": true
+  },
+  {
+    "name": "rx550-tts",
+    "url": "http://rx550-tts:8082",
+    "binding": "RX550_TTS_VPC",
+    "models": ["kokoro-*"],
+    "audio": true
+  }
+]
+```
+
+Routing rules:
+
+1. `?upstream=<name>` or `x-gateway-upstream: <name>` wins.
+2. A model matching a configured `models` pattern (or discovered via the
+   upstream's `/v1/models`) selects that upstream.
+3. Audio requests with an unmatched model go to the first `audio: true` upstream.
+4. Otherwise requests go to the default upstream.
+
+If a single llama.cpp server on the RX 550 serves both decision and audio
+models, configure just that one upstream with `"audio": true`. Separate servers
+(decision LLM, whisper.cpp, TTS) get separate entries and VPC services as above.
+
+### 4. Run the model servers privately
+
+Example commands (adjust model paths, ports, and GPU flags):
+
+```sh
+# Old laptop: llama.cpp
+llama-server -m ~/models/qwen3-4b-instruct.gguf --host 127.0.0.1 --port 8080
+
+# RX 550: decision model (Vulkan)
+llama-server -m ~/models/decision-1.5b.gguf --host 192.168.0.50 --port 8080 --device Vulkan0 -ngl 99
+
+# RX 550: whisper.cpp (speech-to-text)
+whisper-server -m ~/models/ggml-large-v3-turbo.bin --host 192.168.0.50 --port 8081
+
+# RX 550: TTS server exposing OpenAI-compatible /v1/audio/speech
+# e.g. a Kokoro/llama.cpp TTS server on port 8082
+```
+
+Keep the hosts firewalled so only the LAN / tunnel machine can reach these
+ports. The gateway reaches them over the private tunnel; nothing is published
+to public DNS.
+
+### 5. Deploy
+
+```sh
+pnpm exec wrangler login   # or use CLOUDFLARE_API_KEY + CLOUDFLARE_EMAIL
+pnpm deploy
+```
+
+`pnpm deploy` builds the SvelteKit UI and the AOT-compiled Worker bundle, then
+runs `wrangler deploy`. The custom domain route `ai.raygen.dev` requires the
+`raygen.dev` zone to be in the same Cloudflare account.
+
+Optional vars:
+
+- `RP_ID` / `RP_ORIGIN`: pin WebAuthn relying party (defaults to request
+  hostname/origin).
+- `MAX_SHORT_LIVED_TTL_SECONDS`: cap short-lived token lifetime (default 86400).
+
+### 6. First run
+
+Open `https://ai.raygen.dev`:
+
+1. Create the owner account with email and password.
+2. Go to **Account** and add a passkey (Touch ID, Windows Hello, or a security
+   key). Passkeys work alongside the password for sign-in.
+3. Go to **Tokens** to create API tokens or mint short-lived tokens.
+4. **Overview** shows requests, tokens, latency, TTFT, tokens/sec, upstream
+   health, breakdowns, and recent request metadata. **Upstreams** shows each
+   upstream's private transport, health response, and discovered models.
+5. `/docs` serves the Scalar API reference and `/openapi.json` the OpenAPI 3.1
+   spec.
+
+## API examples
+
+Authenticate with `Authorization: Bearer <token>` or `x-api-key: <token>`.
+
+```sh copy Copy curl
+# List models across all upstreams
+curl https://ai.raygen.dev/v1/models \
+  -H "authorization: Bearer $GATEWAY_TOKEN"
+
+# Chat completion (JSON)
+curl https://ai.raygen.dev/v1/chat/completions \
+  -H "authorization: Bearer $GATEWAY_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"model":"qwen3-4b-instruct","messages":[{"role":"user","content":"hi"}]}'
+
+# Streaming SSE
+curl -N https://ai.raygen.dev/v1/chat/completions \
+  -H "authorization: Bearer $GATEWAY_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"model":"qwen3-4b-instruct","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# RX 550 decision model
+curl https://ai.raygen.dev/v1/chat/completions \
+  -H "authorization: Bearer $GATEWAY_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"model":"decision-1.5b","messages":[{"role":"user","content":"classify this"}]}'
+
+# Audio transcription (routed by model or ?upstream=rx550-whisper)
+curl https://ai.raygen.dev/v1/audio/transcriptions \
+  -H "authorization: Bearer $GATEWAY_TOKEN" \
+  -F model=whisper-large-v3-turbo -F file=@sample.wav
+
+# Audio speech
+curl https://ai.raygen.dev/v1/audio/speech \
+  -H "authorization: Bearer $GATEWAY_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"model":"kokoro-82m","input":"hello world"}' -o speech.wav
+
+# Native llama.cpp routes
+curl https://ai.raygen.dev/health
+curl https://ai.raygen.dev/props -H "authorization: Bearer $GATEWAY_TOKEN"
+curl "https://ai.raygen.dev/slots?upstream=rx550" -H "authorization: Bearer $GATEWAY_TOKEN"
+curl https://ai.raygen.dev/upstreams/rx550/health -H "authorization: Bearer $GATEWAY_TOKEN"
+curl https://ai.raygen.dev/upstreams/rx550-whisper/inference \
+  -H "authorization: Bearer $GATEWAY_TOKEN" -F file=@sample.wav
+
+# Mint a short-lived token from a standard API token
+curl https://ai.raygen.dev/api/tokens/short-lived \
+  -H "authorization: Bearer $GATEWAY_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"name":"ephemeral-worker","ttlSeconds":3600}'
+```
+
+`/health` is unauthenticated and proxies the default upstream's llama.cpp
+health check (`?upstream=<name>` selects another upstream). Every other
+inference and native route requires an API token.
+
+## Analytics and privacy
+
+Each proxied request records metadata only: request id, token id/name, upstream,
+method, path, endpoint kind, model, client label, stream flag, status, error
+type, stop reason, latency, TTFT, input/output/total/cached tokens, tokens/sec,
+request/response bytes, audio seconds, and auth kind. Prompt and completion text
+are never stored or logged.
+
+Records go to:
+
+- `StatsStore` Durable Object (SQLite) backing `/api/stats` and the dashboard
+  (180-day retention, 15-second aggregate cache).
+- Workers Analytics Engine dataset `ai_gateway_requests` (index: token id;
+  blobs: token name, upstream, method, path, endpoint kind, model, client,
+  error, auth kind; doubles: status, ms, ttft, input/output/total tokens,
+  tokens/sec, request/response bytes, audio seconds).
+- Structured JSON console logs (`event: "request"`).
+
+## Repository layout
+
+```
+src/
+  worker.ts       Worker entry: request context, CORS preflight, StatsStore export
+  app.ts          Elysia 2 route definitions (built with AOT plugin)
+  auth.ts         password, sessions, tokens, rate limiting
+  passkeys.ts     WebAuthn registration and authentication
+  proxy.ts        OpenAI/native/audio forwarding and stream metering
+  upstreams.ts    VPC fetch, model discovery/routing, health probes
+  analytics.ts    usage/TTFT/audio extraction and record writing
+  stats.ts        analytics aggregation and D1/DO SQL helpers
+  store.ts        StatsStore Durable Object
+  db.ts           D1 schema and queries (users, passkeys, sessions, tokens)
+  env.ts          Env and UPSTREAMS parsing
+  openapi.ts      OpenAPI 3.1 spec
+  docs.ts         Scalar HTML page
+  crypto.ts/http.ts/context.ts
+web/              SvelteKit dashboard (static build to web/build)
+scripts/build-worker.ts  Bun + Elysia AOT build for workerd
+tests/            Vitest unit tests
+wrangler.jsonc    Worker, assets, D1, DO, Analytics Engine, VPC bindings
+```
+
+## Notes
+
+- Workers VPC is in beta and free on all Workers plans; VPC service bindings
+  enforce the target host/port and prevent SSRF.
+- The default SvelteKit dashboard is served from the Worker's static assets;
+  API, docs, and native paths run the Worker first.
+- `dist/` and `web/build/` are generated by `pnpm build` and are not committed.
+- Local `.dev.vars` overrides `wrangler.jsonc` vars; never commit secrets.

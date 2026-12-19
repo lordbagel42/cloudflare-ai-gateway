@@ -1,0 +1,701 @@
+import type {
+  AuthenticationResponseJSON,
+  RegistrationResponseJSON,
+} from "@simplewebauthn/server";
+import { Elysia } from "elysia";
+import {
+  assertSameOrigin,
+  checkLoginRateLimit,
+  clearFailedLogins,
+  clearSessionCookieHeader,
+  createApiToken,
+  createUserSession,
+  getApiKeyAuth,
+  getSessionAuth,
+  hashPassword,
+  logoutSession,
+  recordFailedLogin,
+  type SessionAuth,
+  sessionCookieHeader,
+  shortLivedMaxTtlSeconds,
+  tokenInfo,
+  validateEmail,
+  validatePassword,
+  verifyPassword,
+} from "./auth";
+import { getRequestContext } from "./context";
+import { randomId } from "./crypto";
+import {
+  countUsers,
+  createFirstUser,
+  deleteOtherSessions,
+  deletePasskey,
+  deleteToken,
+  getUserByEmail,
+  listPasskeys,
+  listTokens,
+  type UserRow,
+  updateToken,
+  updateUserPassword,
+} from "./db";
+import { scalarHtml } from "./docs";
+import type { Env } from "./env";
+import { HttpError, jsonResponse, readJsonObject, stringField } from "./http";
+import { openApiSpec } from "./openapi";
+import {
+  passkeyAuthenticationOptions,
+  passkeyRegistrationOptions,
+  publicPasskey,
+  verifyPasskeyAuthentication,
+  verifyPasskeyRegistration,
+} from "./passkeys";
+import {
+  type InferenceKind,
+  type ProxyAuth,
+  type ProxyContext,
+  proxyJsonInference,
+  proxyModels,
+  proxyMultipartAudio,
+  proxyNative,
+} from "./proxy";
+import { getUpstreamsStatus, listAllModels } from "./upstreams";
+
+interface RouteContext {
+  request: Request;
+  params: Record<string, string>;
+}
+
+type RouteHandler = (context: RouteContext) => Promise<Response> | Response;
+
+function appEnv(request: Request): Env {
+  return getRequestContext(request).env;
+}
+
+function proxyContext(env: Env, request: Request): ProxyContext {
+  const { ctx } = getRequestContext(request);
+  return {
+    env,
+    waitUntil: (promise) => {
+      const safe = promise.catch((error) => {
+        console.error(
+          JSON.stringify({ event: "background_failed", error: `${error}` }),
+        );
+      });
+      try {
+        ctx.waitUntil(safe);
+      } catch {
+        void safe;
+      }
+    },
+  };
+}
+
+function errorResponse(error: unknown): Response {
+  if (error instanceof HttpError) {
+    const type =
+      error.status === 401
+        ? "authentication_error"
+        : error.status === 429
+          ? "rate_limit_error"
+          : error.status >= 500
+            ? "server_error"
+            : "invalid_request_error";
+    return jsonResponse(
+      { error: { message: error.message, type, code: error.code } },
+      error.status,
+      { "access-control-allow-origin": "*" },
+    );
+  }
+  console.error(
+    JSON.stringify({ event: "unhandled_error", error: `${error}` }),
+  );
+  return jsonResponse(
+    {
+      error: {
+        message: "Internal server error",
+        type: "server_error",
+        code: "internal_error",
+      },
+    },
+    500,
+  );
+}
+
+function publicUser(user: UserRow) {
+  return { id: user.id, email: user.email, createdAt: user.created_at };
+}
+
+async function requireSession(
+  env: Env,
+  request: Request,
+): Promise<SessionAuth> {
+  assertSameOrigin(request);
+  const session = await getSessionAuth(env, request);
+  if (!session) {
+    throw new HttpError(401, "Not authenticated", { code: "unauthorized" });
+  }
+  return session;
+}
+
+async function requireProxyAuth(
+  env: Env,
+  request: Request,
+): Promise<ProxyAuth> {
+  const auth = await getApiKeyAuth(env, request);
+  if (!auth) {
+    throw new HttpError(401, "Invalid or missing API key", {
+      code: "invalid_api_key",
+    });
+  }
+  return {
+    tokenId: auth.token.id,
+    tokenName: auth.token.name,
+    userId: auth.userId,
+  };
+}
+
+function requestedUpstreamName(request: Request): string | null {
+  const header = request.headers.get("x-gateway-upstream")?.trim();
+  if (header) return header;
+  const query = new URL(request.url).searchParams.get("upstream")?.trim();
+  return query || null;
+}
+
+async function handleJsonInference(
+  env: Env,
+  request: Request,
+  gatewayPath: string,
+  kind: InferenceKind,
+): Promise<Response> {
+  const auth = await requireProxyAuth(env, request);
+  return proxyJsonInference(
+    proxyContext(env, request),
+    auth,
+    request,
+    gatewayPath,
+    kind,
+    { upstreamName: requestedUpstreamName(request) },
+  );
+}
+
+async function handleMultipartAudio(
+  env: Env,
+  request: Request,
+  gatewayPath: string,
+  kind: InferenceKind,
+): Promise<Response> {
+  const auth = await requireProxyAuth(env, request);
+  return proxyMultipartAudio(
+    proxyContext(env, request),
+    auth,
+    request,
+    gatewayPath,
+    kind,
+    { upstreamName: requestedUpstreamName(request) },
+  );
+}
+
+const app = new Elysia({ name: "gateway", precompile: true });
+
+/**
+ * Registers a bare Elysia route. Keeping routes hook-free lets Elysia use its
+ * inline handler path instead of runtime `new Function`, which workerd blocks.
+ */
+function add(
+  method: "get" | "post" | "patch" | "delete" | "all",
+  path: string,
+  handler: RouteHandler,
+): void {
+  const wrapped = async (context: RouteContext) => {
+    try {
+      return await handler(context);
+    } catch (error) {
+      return errorResponse(error);
+    }
+  };
+  (
+    app[method] as (
+      route: string,
+      hook: { parse: "none" },
+      fn: typeof wrapped,
+    ) => unknown
+  )(path, { parse: "none" }, wrapped);
+}
+
+// System
+add("get", "/healthz", () =>
+  jsonResponse({ ok: true, service: "ai-gateway", time: Date.now() }),
+);
+add("get", "/health", ({ request }) => {
+  const env = appEnv(request);
+  return proxyNative(proxyContext(env, request), null, request, {
+    record: false,
+    authKind: "none",
+  });
+});
+add(
+  "get",
+  "/docs",
+  () =>
+    new Response(scalarHtml(), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "public, max-age=300",
+      },
+    }),
+);
+add("get", "/openapi.json", () =>
+  jsonResponse(openApiSpec, 200, { "cache-control": "public, max-age=300" }),
+);
+
+// Auth
+add("get", "/api/auth/status", async ({ request }) => {
+  const env = appEnv(request);
+  const setupRequired = (await countUsers(env)) === 0;
+  const session = await getSessionAuth(env, request);
+  return jsonResponse({
+    needsSetup: setupRequired,
+    authenticated: Boolean(session),
+    ...(session ? { user: publicUser(session.user) } : {}),
+  });
+});
+add("post", "/api/auth/setup", async ({ request }) => {
+  const env = appEnv(request);
+  const body = await readJsonObject(request);
+  const email = validateEmail(
+    stringField(body, "email", { required: true }) ?? "",
+  );
+  const password = validatePassword(
+    stringField(body, "password", { required: true }) ?? "",
+  );
+  if ((await countUsers(env)) > 0) {
+    throw new HttpError(409, "Setup has already been completed", {
+      code: "setup_complete",
+    });
+  }
+  const user: UserRow = {
+    id: randomId("usr"),
+    email,
+    password_hash: await hashPassword(password),
+    created_at: Date.now(),
+  };
+  const created = await createFirstUser(env, user);
+  if (!created) {
+    throw new HttpError(409, "Setup has already been completed", {
+      code: "setup_complete",
+    });
+  }
+  const session = await createUserSession(env, request, user.id);
+  return jsonResponse({ user: publicUser(user) }, 201, {
+    "set-cookie": sessionCookieHeader(
+      request,
+      session.token,
+      session.expiresAt,
+    ),
+  });
+});
+add("post", "/api/auth/login", async ({ request }) => {
+  const env = appEnv(request);
+  const body = await readJsonObject(request);
+  const email = validateEmail(
+    stringField(body, "email", { required: true }) ?? "",
+  );
+  const password =
+    stringField(body, "password", { required: true, maxLength: 256 }) ?? "";
+  await checkLoginRateLimit(env, request, email);
+  const user = await getUserByEmail(env, email);
+  const valid = user
+    ? await verifyPassword(password, user.password_hash)
+    : false;
+  if (!user || !valid) {
+    await recordFailedLogin(env, request, email);
+    throw new HttpError(401, "Invalid email or password", {
+      code: "invalid_credentials",
+    });
+  }
+  await clearFailedLogins(env, request, email);
+  const session = await createUserSession(env, request, user.id);
+  return jsonResponse({ user: publicUser(user) }, 200, {
+    "set-cookie": sessionCookieHeader(
+      request,
+      session.token,
+      session.expiresAt,
+    ),
+  });
+});
+add("post", "/api/auth/logout", async ({ request }) => {
+  const env = appEnv(request);
+  assertSameOrigin(request);
+  await logoutSession(env, request);
+  return new Response(null, {
+    status: 204,
+    headers: { "set-cookie": clearSessionCookieHeader(request) },
+  });
+});
+add("get", "/api/auth/me", async ({ request }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  return jsonResponse({ user: publicUser(session.user) });
+});
+add("post", "/api/auth/password", async ({ request }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  const body = await readJsonObject(request);
+  const currentPassword =
+    stringField(body, "currentPassword", { required: true }) ?? "";
+  const newPassword = validatePassword(
+    stringField(body, "newPassword", { required: true }) ?? "",
+  );
+  if (!(await verifyPassword(currentPassword, session.user.password_hash))) {
+    throw new HttpError(400, "Current password is incorrect", {
+      code: "invalid_password",
+    });
+  }
+  await updateUserPassword(
+    env,
+    session.user.id,
+    await hashPassword(newPassword),
+  );
+  await deleteOtherSessions(env, session.user.id, session.sessionId);
+  return jsonResponse({ ok: true });
+});
+
+// Passkeys
+add("get", "/api/auth/passkeys", async ({ request }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  const passkeys = await listPasskeys(env, session.user.id);
+  return jsonResponse({ passkeys: passkeys.map(publicPasskey) });
+});
+add("post", "/api/auth/passkeys/register/options", async ({ request }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  return jsonResponse(
+    await passkeyRegistrationOptions(env, request, session.user),
+  );
+});
+add("post", "/api/auth/passkeys/register/verify", async ({ request }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  const body = await readJsonObject(request);
+  const challengeId =
+    stringField(body, "challengeId", { required: true }) ?? "";
+  const response = body.response;
+  if (!response || typeof response !== "object") {
+    throw new HttpError(400, "Passkey response is required", {
+      code: "invalid_field",
+    });
+  }
+  const name = typeof body.name === "string" ? body.name : undefined;
+  const passkey = await verifyPasskeyRegistration(env, request, session.user, {
+    challengeId,
+    response: response as RegistrationResponseJSON,
+    name,
+  });
+  return jsonResponse({ passkey }, 201);
+});
+add("post", "/api/auth/passkeys/login/options", async ({ request }) => {
+  const env = appEnv(request);
+  const body = await readJsonObject(request);
+  const email =
+    typeof body.email === "string" && body.email.trim()
+      ? body.email.trim()
+      : undefined;
+  return jsonResponse(await passkeyAuthenticationOptions(env, request, email));
+});
+add("post", "/api/auth/passkeys/login/verify", async ({ request }) => {
+  const env = appEnv(request);
+  const body = await readJsonObject(request);
+  const challengeId =
+    stringField(body, "challengeId", { required: true }) ?? "";
+  const response = body.response;
+  if (!response || typeof response !== "object") {
+    throw new HttpError(400, "Passkey response is required", {
+      code: "invalid_field",
+    });
+  }
+  const user = await verifyPasskeyAuthentication(env, request, {
+    challengeId,
+    response: response as AuthenticationResponseJSON,
+  });
+  const session = await createUserSession(env, request, user.id);
+  return jsonResponse({ user: publicUser(user) }, 200, {
+    "set-cookie": sessionCookieHeader(
+      request,
+      session.token,
+      session.expiresAt,
+    ),
+  });
+});
+add("delete", "/api/auth/passkeys/:id", async ({ request, params }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  await deletePasskey(env, params.id ?? "", session.user.id);
+  return new Response(null, { status: 204 });
+});
+
+// Tokens
+add("get", "/api/tokens", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const rows = await listTokens(env);
+  return jsonResponse({ tokens: rows.map(tokenInfo) });
+});
+add("post", "/api/tokens", async ({ request }) => {
+  const env = appEnv(request);
+  const session = await requireSession(env, request);
+  const body = await readJsonObject(request);
+  const name =
+    stringField(body, "name", { required: true, maxLength: 64 }) ?? "";
+  let expiresAt: number | null = null;
+  if (body.expiresInSeconds !== undefined && body.expiresInSeconds !== null) {
+    const seconds = Number(body.expiresInSeconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      throw new HttpError(400, "expiresInSeconds must be a positive number", {
+        code: "invalid_field",
+      });
+    }
+    expiresAt = Date.now() + Math.min(seconds, 10 * 365 * 86_400) * 1000;
+  }
+  const created = await createApiToken(env, session.user.id, {
+    name,
+    expiresAt,
+    kind: "standard",
+  });
+  return jsonResponse({ token: created.token, tokenInfo: created.info }, 201);
+});
+add("patch", "/api/tokens/:id", async ({ request, params }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const body = await readJsonObject(request);
+  const fields: { name?: string; revoked_at?: number | null } = {};
+  const name = stringField(body, "name", { maxLength: 64 });
+  if (name !== undefined) fields.name = name;
+  if (typeof body.revoked === "boolean") {
+    fields.revoked_at = body.revoked ? Date.now() : null;
+  }
+  if (fields.name === undefined && fields.revoked_at === undefined) {
+    throw new HttpError(400, "Provide name or revoked to update", {
+      code: "invalid_field",
+    });
+  }
+  const row = await updateToken(env, params.id ?? "", fields);
+  if (!row) {
+    throw new HttpError(404, "Token not found", { code: "token_not_found" });
+  }
+  return jsonResponse({ token: tokenInfo(row) });
+});
+add("delete", "/api/tokens/:id", async ({ request, params }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const deleted = await deleteToken(env, params.id ?? "");
+  if (!deleted) {
+    throw new HttpError(404, "Token not found", { code: "token_not_found" });
+  }
+  return new Response(null, { status: 204 });
+});
+add("post", "/api/tokens/short-lived", async ({ request }) => {
+  const env = appEnv(request);
+  const body = await readJsonObject(request);
+  let userId: string | null = null;
+  const session = await getSessionAuth(env, request);
+  if (session) {
+    assertSameOrigin(request);
+    userId = session.user.id;
+  } else {
+    const apiAuth = await getApiKeyAuth(env, request);
+    if (!apiAuth) {
+      throw new HttpError(401, "Authentication required", {
+        code: "unauthorized",
+      });
+    }
+    if (apiAuth.token.kind === "short_lived") {
+      throw new HttpError(
+        403,
+        "Short-lived tokens cannot mint further tokens",
+        { code: "short_lived_token" },
+      );
+    }
+    userId = apiAuth.userId;
+  }
+  const name = stringField(body, "name", { maxLength: 64 }) ?? "Short-lived";
+  let ttlSeconds = 3600;
+  if (body.ttlSeconds !== undefined && body.ttlSeconds !== null) {
+    const parsed = Number(body.ttlSeconds);
+    if (!Number.isFinite(parsed) || parsed < 30) {
+      throw new HttpError(400, "ttlSeconds must be at least 30", {
+        code: "invalid_field",
+      });
+    }
+    ttlSeconds = Math.min(Math.floor(parsed), shortLivedMaxTtlSeconds(env));
+  } else {
+    ttlSeconds = Math.min(ttlSeconds, shortLivedMaxTtlSeconds(env));
+  }
+  const expiresAt = Date.now() + ttlSeconds * 1000;
+  const created = await createApiToken(env, userId, {
+    name,
+    expiresAt,
+    kind: "short_lived",
+  });
+  return jsonResponse(
+    {
+      token: created.token,
+      expiresAt,
+      tokenInfo: created.info,
+    },
+    201,
+  );
+});
+
+// Analytics and upstreams
+add("get", "/api/stats", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const params = new URL(request.url).searchParams;
+  const limitRaw = Number(params.get("limit"));
+  const stub = env.STATS.get(env.STATS.idFromName("global"));
+  const result = await stub.stats({
+    range: params.get("range") ?? undefined,
+    keyId: params.get("keyId") || undefined,
+    model: params.get("model") || undefined,
+    limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
+  });
+  return jsonResponse(result);
+});
+add("get", "/api/upstreams", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  return jsonResponse(await getUpstreamsStatus(env));
+});
+
+// Models
+add("get", "/v1/models", async ({ request }) => {
+  const env = appEnv(request);
+  const auth = await requireProxyAuth(env, request);
+  return proxyModels(proxyContext(env, request), auth, request);
+});
+add("get", "/v1/models/*", async ({ request }) => {
+  const env = appEnv(request);
+  await requireProxyAuth(env, request);
+  const pathname = new URL(request.url).pathname;
+  let id: string;
+  try {
+    id = decodeURIComponent(pathname.slice("/v1/models/".length)).trim();
+  } catch {
+    throw new HttpError(400, "Invalid model id", { code: "invalid_model" });
+  }
+  if (!id) {
+    throw new HttpError(400, "Model id is required", {
+      code: "invalid_model",
+    });
+  }
+  const list = await listAllModels(env);
+  const found = list.data.find((model) => model.id === id);
+  if (!found) {
+    throw new HttpError(404, `Model not found: ${id}`, {
+      code: "model_not_found",
+    });
+  }
+  return jsonResponse(found);
+});
+
+// OpenAI-compatible inference
+add("post", "/v1/chat/completions", ({ request }) =>
+  handleJsonInference(appEnv(request), request, "/v1/chat/completions", "chat"),
+);
+add("post", "/v1/completions", ({ request }) =>
+  handleJsonInference(
+    appEnv(request),
+    request,
+    "/v1/completions",
+    "completion",
+  ),
+);
+add("post", "/v1/responses", ({ request }) =>
+  handleJsonInference(appEnv(request), request, "/v1/responses", "responses"),
+);
+add("post", "/v1/embeddings", ({ request }) =>
+  handleJsonInference(appEnv(request), request, "/v1/embeddings", "embeddings"),
+);
+add("post", "/v1/audio/speech", ({ request }) =>
+  handleJsonInference(
+    appEnv(request),
+    request,
+    "/v1/audio/speech",
+    "audio_speech",
+  ),
+);
+add("post", "/v1/audio/transcriptions", ({ request }) =>
+  handleMultipartAudio(
+    appEnv(request),
+    request,
+    "/v1/audio/transcriptions",
+    "audio_transcription",
+  ),
+);
+add("post", "/v1/audio/translations", ({ request }) =>
+  handleMultipartAudio(
+    appEnv(request),
+    request,
+    "/v1/audio/translations",
+    "audio_translation",
+  ),
+);
+
+// Native llama.cpp passthrough
+const NATIVE_ROOT_PATHS = [
+  "/props",
+  "/slots",
+  "/slots/*",
+  "/metrics",
+  "/tokenize",
+  "/detokenize",
+  "/embedding",
+  "/embeddings",
+  "/completion",
+  "/infill",
+  "/rerank",
+  "/inference",
+  "/load",
+];
+
+for (const path of NATIVE_ROOT_PATHS) {
+  add("all", path, async ({ request }) => {
+    const env = appEnv(request);
+    const auth = await requireProxyAuth(env, request);
+    return proxyNative(proxyContext(env, request), auth, request);
+  });
+}
+
+add("all", "/upstreams/*", async ({ request }) => {
+  const env = appEnv(request);
+  const auth = await requireProxyAuth(env, request);
+  const url = new URL(request.url);
+  const rest = url.pathname.slice("/upstreams/".length);
+  const slash = rest.indexOf("/");
+  let upstreamName: string;
+  try {
+    upstreamName = decodeURIComponent(
+      slash === -1 ? rest : rest.slice(0, slash),
+    );
+  } catch {
+    throw new HttpError(400, "Invalid upstream name", {
+      code: "invalid_upstream",
+    });
+  }
+  if (!upstreamName) {
+    throw new HttpError(400, "Upstream name is required", {
+      code: "invalid_upstream",
+    });
+  }
+  const subPath = slash === -1 ? "/" : rest.slice(slash);
+  const params = new URLSearchParams(url.search);
+  params.delete("upstream");
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  return proxyNative(proxyContext(env, request), auth, request, {
+    upstreamName,
+    pathOverride: `${subPath}${suffix}`,
+  });
+});
+
+export { app };

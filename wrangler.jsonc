@@ -1,0 +1,57 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ai-gateway",
+  "main": "dist/worker.js",
+  "compatibility_date": "2026-12-19",
+  "observability": { "enabled": true },
+  "routes": [{ "pattern": "ai.raygen.dev", "custom_domain": true }],
+  "assets": {
+    "directory": "./web/build",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/v1/*",
+      "/upstreams/*",
+      "/health",
+      "/healthz",
+      "/docs",
+      "/openapi.json",
+      "/props",
+      "/slots",
+      "/slots/*",
+      "/metrics",
+      "/tokenize",
+      "/detokenize",
+      "/embedding",
+      "/embeddings",
+      "/completion",
+      "/infill",
+      "/rerank",
+      "/inference",
+      "/load"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ai-gateway",
+      "database_id": "replace-with-your-d1-id"
+    }
+  ],
+  "analytics_engine_datasets": [
+    { "binding": "ANALYTICS", "dataset": "ai_gateway_requests" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "STATS", "class_name": "StatsStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["StatsStore"] }],
+  "vars": {
+    "UPSTREAMS": "[{\"name\":\"laptop\",\"url\":\"http://127.0.0.1:8080\",\"binding\":\"LLAMA_VPC\",\"default\":true},{\"name\":\"rx550\",\"url\":\"http://127.0.0.1:8081\",\"binding\":\"RX550_VPC\",\"audio\":true}]"
+  }
+  // Private model hosts are reached through Workers VPC bindings, never public DNS.
+  // Create each VPC Service once with `wrangler vpc service create` (see README), then add:
+  // "vpc_services": [
+  //   { "binding": "LLAMA_VPC", "service_id": "<laptop-llama-vpc-id>", "remote": true },
+  //   { "binding": "RX550_VPC", "service_id": "<rx550-llama-vpc-id>", "remote": true }
+  // ]
+}
