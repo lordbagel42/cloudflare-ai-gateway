@@ -46,13 +46,16 @@ OpenAPI docs, D1, Durable Objects, and Workers Analytics Engine.
   upstream.
 - **Auth**: email/password (PBKDF2-SHA256, 210k iterations) and passkeys
   (WebAuthn) with a signed-in session cookie. The first-run setup flow creates
-  the single owner account.
+  the single owner account and requires the `SETUP_TOKEN` secret, so nobody
+  can claim a fresh deployment before you do.
 - **Token control UI**: create/rename/revoke/delete API tokens, inspect last
   use and expiry, and mint short-lived tokens (`kind: "short_lived"`) from the
   dashboard or API.
 - **Short-lived token API**: `POST /api/tokens/short-lived` accepts a dashboard
   session or any active standard API token. Short-lived tokens cannot mint
   further tokens and are capped by `MAX_SHORT_LIVED_TTL_SECONDS` (default 86400).
+  A token minted by another token never outlives it and stops working as soon
+  as that parent is revoked, expires, or is deleted.
 - **Analytics**: per-request metadata in a SQLite Durable Object and Workers
   Analytics Engine (status, latency, TTFT, tokens, tokens/sec, cached tokens,
   audio seconds, upstream, model, token, endpoint, errors). Prompt and
@@ -236,8 +239,12 @@ to public DNS.
 
 ```sh
 pnpm exec wrangler login   # or use CLOUDFLARE_API_KEY + CLOUDFLARE_EMAIL
+openssl rand -base64 32 | pnpm exec wrangler secret put SETUP_TOKEN
 pnpm deploy
 ```
+
+Keep the `SETUP_TOKEN` value; first-run setup asks for it. Setup is disabled
+while the secret is unset.
 
 `pnpm deploy` builds the SvelteKit UI and the AOT-compiled Worker bundle, then
 runs `wrangler deploy`. The custom domain route `ai.raygen.dev` requires the
@@ -253,7 +260,7 @@ Optional vars:
 
 Open `https://ai.raygen.dev`:
 
-1. Create the owner account with email and password.
+1. Create the owner account with email, password, and the `SETUP_TOKEN` value.
 2. Go to **Account** and add a passkey (Touch ID, Windows Hello, or a security
    key). Passkeys work alongside the password for sign-in.
 3. Go to **Tokens** to create API tokens or mint short-lived tokens.

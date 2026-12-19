@@ -1,7 +1,6 @@
 import {
   buildRecord,
   extractResponseJson,
-  label,
   type MeterResult,
   recordRequest,
   StreamMeter,
@@ -66,54 +65,48 @@ function gatewayHeaders(
   return headers;
 }
 
+/** Upstream response headers a caller may see; everything else stays private. */
+const FORWARDED_RESPONSE_HEADERS = [
+  "content-type",
+  "content-disposition",
+  "content-language",
+  "cache-control",
+  "retry-after",
+  "x-audio-duration",
+];
+
 function responseHeaders(
   upstreamHeaders: Headers,
   requestId: string,
   upstreamName: string,
 ): Headers {
   const headers = new Headers();
-  const blocked = new Set([
-    "content-length",
-    "content-encoding",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "upgrade",
-    "set-cookie",
-    "date",
-    "server",
-  ]);
-  upstreamHeaders.forEach((value, name) => {
-    if (blocked.has(name.toLowerCase())) return;
-    headers.set(name, value);
-  });
+  for (const name of FORWARDED_RESPONSE_HEADERS) {
+    const value = upstreamHeaders.get(name);
+    if (value !== null) headers.set(name, value);
+  }
   headers.set("x-gateway-request-id", requestId);
   headers.set("x-gateway-upstream", upstreamName);
   headers.set("access-control-allow-origin", "*");
   return headers;
 }
 
+function errorCode(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(value)
+    ? value
+    : undefined;
+}
+
 function extractErrorType(raw: unknown, status: number): string {
   if (raw && typeof raw === "object") {
     const value = raw as Record<string, unknown>;
     const error = value.error;
-    if (typeof error === "string") return label(error, 128) ?? `http_${status}`;
+    // Only short machine codes are recorded. Messages can echo prompt text.
     if (error && typeof error === "object") {
       const errorObject = error as Record<string, unknown>;
-      const found =
-        label(errorObject.code, 128) ??
-        label(errorObject.type, 128) ??
-        label(errorObject.message, 128);
+      const found = errorCode(errorObject.code) ?? errorCode(errorObject.type);
       if (found) return found;
     }
-    const detail = label(value.detail, 128);
-    if (detail) return detail;
-    const message = label(value.message, 128);
-    if (message) return message;
   }
   return `http_${status}`;
 }

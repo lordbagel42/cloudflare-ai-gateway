@@ -292,7 +292,7 @@ export const openApiSpec = {
         tags: ["Native", "System"],
         summary: "llama.cpp /health passthrough",
         description:
-          "Unauthenticated passthrough to the default upstream's /health endpoint. Use ?upstream=<name> to check another upstream.",
+          "Without a token, returns the cached health of the default upstream ({status: ok|unavailable}). With a token it passes through to the upstream's /health, and ?upstream=<name> selects another upstream.",
         parameters: [
           { name: "upstream", in: "query", schema: { type: "string" } },
         ],

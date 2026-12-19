@@ -14,6 +14,8 @@ export interface Env {
   RP_ORIGIN?: string;
   SESSION_TTL_DAYS?: string;
   MAX_SHORT_LIVED_TTL_SECONDS?: string;
+  /** Secret required to create the first account; setup is disabled without it. */
+  SETUP_TOKEN?: string;
   /** VPC service bindings such as VPC_LAPTOP, plus optional secrets. */
   [binding: string]: unknown;
 }

@@ -169,7 +169,9 @@ function shareWidth(group: StatsGroup, max: number): string {
             <div style="font-size:11.5px;color:var(--text-faint);margin-top:2px">
               {upstream.models.length} models · {upstream.bindingConfigured
                 ? "VPC binding"
-                : "direct URL"}
+                : upstream.binding
+                  ? "binding missing"
+                  : "direct URL"}
             </div>
           </div>
           <div style="text-align:right;font-size:11.5px;color:var(--text-muted);font-family:var(--mono)">

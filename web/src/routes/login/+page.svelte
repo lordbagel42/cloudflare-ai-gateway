@@ -12,6 +12,7 @@ import { goto } from "$app/navigation";
 let email = $state("");
 let password = $state("");
 let confirmPassword = $state("");
+let setupToken = $state("");
 let error = $state("");
 let loading = $state(false);
 let passkeyLoading = $state(false);
@@ -54,7 +55,9 @@ async function handleSubmit(event: SubmitEvent) {
     const path = needsSetup ? "/api/auth/setup" : "/api/auth/login";
     const result = await api<{ user: User }>(path, {
       method: "POST",
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify(
+        needsSetup ? { email, password, setupToken } : { email, password },
+      ),
     });
     setSignedIn(result.user);
     await goto("/", { replaceState: true });
@@ -172,6 +175,18 @@ async function handlePasskeyLogin() {
               placeholder="Repeat your password"
               required
               bind:value={confirmPassword}
+            />
+          </label>
+          <label class="field">
+            <span class="field-label">Setup token</span>
+            <input
+              class="input"
+              type="password"
+              name="setupToken"
+              autocomplete="off"
+              placeholder="The SETUP_TOKEN secret"
+              required
+              bind:value={setupToken}
             />
           </label>
         {/if}

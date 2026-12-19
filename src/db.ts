@@ -44,9 +44,11 @@ CREATE TABLE IF NOT EXISTS tokens (
   created_at INTEGER NOT NULL,
   expires_at INTEGER,
   revoked_at INTEGER,
-  last_used_at INTEGER
+  last_used_at INTEGER,
+  parent_id TEXT
 );
 CREATE INDEX IF NOT EXISTS tokens_user ON tokens (user_id);
+CREATE INDEX IF NOT EXISTS tokens_parent ON tokens (parent_id);
 CREATE TABLE IF NOT EXISTS login_failures (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,
@@ -100,6 +102,15 @@ export interface TokenRow {
   expires_at: number | null;
   revoked_at: number | null;
   last_used_at: number | null;
+  /** Token that minted this short-lived token; the child dies with it. */
+  parent_id: string | null;
+}
+
+/** A token row plus the state of the token that minted it, if any. */
+export interface TokenAuthRow extends TokenRow {
+  parent_found: string | null;
+  parent_expires_at: number | null;
+  parent_revoked_at: number | null;
 }
 
 let schemaReady: Promise<void> | undefined;
@@ -360,14 +371,12 @@ export async function consumeChallenge(
   now: number,
 ): Promise<ChallengeRow | undefined> {
   const d1 = await db(env);
+  // Delete and read in one statement so a challenge can be used only once,
+  // even by concurrent verify requests.
   const row = await d1
-    .prepare("SELECT * FROM webauthn_challenges WHERE id = ?")
+    .prepare("DELETE FROM webauthn_challenges WHERE id = ? RETURNING *")
     .bind(id)
     .first<ChallengeRow>();
-  await d1
-    .prepare("DELETE FROM webauthn_challenges WHERE id = ?")
-    .bind(id)
-    .run();
   if (!row || row.kind !== kind || row.expires_at <= now) return undefined;
   return row;
 }
@@ -379,8 +388,8 @@ export async function insertToken(env: Env, row: TokenRow): Promise<void> {
   await d1
     .prepare(
       `INSERT INTO tokens
-        (id, user_id, name, prefix, hash, kind, created_at, expires_at, revoked_at, last_used_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, user_id, name, prefix, hash, kind, created_at, expires_at, revoked_at, last_used_at, parent_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       row.id,
@@ -393,6 +402,7 @@ export async function insertToken(env: Env, row: TokenRow): Promise<void> {
       row.expires_at,
       row.revoked_at,
       row.last_used_at,
+      row.parent_id,
     )
     .run();
 }
@@ -400,13 +410,18 @@ export async function insertToken(env: Env, row: TokenRow): Promise<void> {
 export async function getTokenByHash(
   env: Env,
   hash: string,
-): Promise<TokenRow | undefined> {
+): Promise<TokenAuthRow | undefined> {
   const d1 = await db(env);
   return (
     (await d1
-      .prepare("SELECT * FROM tokens WHERE hash = ?")
+      .prepare(
+        `SELECT t.*, p.id AS parent_found, p.expires_at AS parent_expires_at,
+                p.revoked_at AS parent_revoked_at
+           FROM tokens t LEFT JOIN tokens p ON p.id = t.parent_id
+          WHERE t.hash = ?`,
+      )
       .bind(hash)
-      .first<TokenRow>()) ?? undefined
+      .first<TokenAuthRow>()) ?? undefined
   );
 }
 

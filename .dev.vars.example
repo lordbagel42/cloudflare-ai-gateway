@@ -4,3 +4,5 @@
 # RP_ID=localhost
 # RP_ORIGIN=http://localhost:8787
 # MAX_SHORT_LIVED_TTL_SECONDS=86400
+# Required for first-run setup:
+# SETUP_TOKEN=change-me

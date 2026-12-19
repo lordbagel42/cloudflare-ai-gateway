@@ -30,7 +30,8 @@ export interface UpstreamHealth {
   error?: string;
 }
 
-export interface UpstreamStatus extends UpstreamConfig {
+export interface UpstreamStatus extends Omit<UpstreamConfig, "headers"> {
+  headerNames?: string[];
   bindingConfigured: boolean;
   discoveredModels: string[];
   models: string[];
@@ -92,8 +93,13 @@ export async function fetchUpstream(
     }
   }
   const requestInit: RequestInit = { ...init, headers };
-  const binding = bindingFor(env, upstream);
-  if (binding) {
+  if (upstream.binding) {
+    // Fail closed: an upstream configured for a VPC binding is never fetched
+    // over the public network, even when the binding is missing.
+    const binding = bindingFor(env, upstream);
+    if (!binding) {
+      throw new Error(`VPC binding ${upstream.binding} is not configured`);
+    }
     return binding.fetch(target, requestInit);
   }
   return fetch(target, requestInit);
@@ -328,8 +334,11 @@ export async function getUpstreamsStatus(env: Env): Promise<{
       const models = [
         ...new Set([...discovery.models, ...(upstream.models ?? [])]),
       ];
+      // Header names only: upstream credentials never leave the Worker.
+      const { headers, ...config } = upstream;
       return {
-        ...upstream,
+        ...config,
+        ...(headers ? { headerNames: Object.keys(headers) } : {}),
         bindingConfigured: Boolean(bindingFor(env, upstream)),
         discoveredModels: discovery.models,
         models,

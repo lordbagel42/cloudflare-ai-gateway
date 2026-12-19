@@ -269,7 +269,12 @@ export function tokenInfo(row: TokenRow): TokenInfo {
 export async function createApiToken(
   env: Env,
   userId: string,
-  options: { name: string; expiresAt?: number | null; kind?: string },
+  options: {
+    name: string;
+    expiresAt?: number | null;
+    kind?: string;
+    parentId?: string | null;
+  },
 ): Promise<{ token: string; row: TokenRow; info: TokenInfo }> {
   const raw = `gw_${randomToken(32)}`;
   const now = Date.now();
@@ -284,6 +289,7 @@ export async function createApiToken(
     revoked_at: null,
     last_used_at: null,
     kind: options.kind ?? "standard",
+    parent_id: options.parentId ?? null,
   };
   await insertToken(env, row);
   return { token: raw, row, info: tokenInfo(row) };
@@ -303,6 +309,18 @@ export async function getApiKeyAuth(
   const row = await getTokenByHash(env, await sha256Hex(presented));
   if (!row) return undefined;
   if (tokenStatus(row) !== "active") return undefined;
+  // A short-lived token minted by another token stops working as soon as its
+  // parent is revoked, expires, or is deleted.
+  if (
+    row.parent_id &&
+    (!row.parent_found ||
+      tokenStatus({
+        expires_at: row.parent_expires_at,
+        revoked_at: row.parent_revoked_at,
+      }) !== "active")
+  ) {
+    return undefined;
+  }
   const now = Date.now();
   if (!row.last_used_at || now - row.last_used_at > 60_000) {
     await touchToken(env, row.id, now);
@@ -351,6 +369,17 @@ function clientIpFromRequest(request: Request): string {
     request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
     "unknown"
   );
+}
+
+/** True when the presented setup token matches the SETUP_TOKEN secret. */
+export async function setupTokenMatches(
+  env: Env,
+  presented: string | undefined,
+): Promise<boolean> {
+  const expected = env.SETUP_TOKEN;
+  if (!expected || !presented) return false;
+  const [a, b] = await Promise.all([sha256Hex(presented), sha256Hex(expected)]);
+  return timingSafeEqual(encoder.encode(a), encoder.encode(b));
 }
 
 export function shortLivedMaxTtlSeconds(env: Env): number {

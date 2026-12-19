@@ -17,6 +17,7 @@ import {
   recordFailedLogin,
   type SessionAuth,
   sessionCookieHeader,
+  setupTokenMatches,
   shortLivedMaxTtlSeconds,
   tokenInfo,
   validateEmail,
@@ -40,6 +41,7 @@ import {
 } from "./db";
 import { scalarHtml } from "./docs";
 import type { Env } from "./env";
+import { defaultUpstream } from "./env";
 import { HttpError, jsonResponse, readJsonObject, stringField } from "./http";
 import { openApiSpec } from "./openapi";
 import {
@@ -58,7 +60,12 @@ import {
   proxyMultipartAudio,
   proxyNative,
 } from "./proxy";
-import { getUpstreamsStatus, listAllModels } from "./upstreams";
+import {
+  checkUpstreamHealth,
+  getUpstreams,
+  getUpstreamsStatus,
+  listAllModels,
+} from "./upstreams";
 
 interface RouteContext {
   request: Request;
@@ -226,12 +233,36 @@ function add(
 add("get", "/healthz", () =>
   jsonResponse({ ok: true, service: "ai-gateway", time: Date.now() }),
 );
-add("get", "/health", ({ request }) => {
+add("get", "/health", async ({ request }) => {
   const env = appEnv(request);
-  return proxyNative(proxyContext(env, request), null, request, {
-    record: false,
-    authKind: "none",
-  });
+  // With a token, /health is a normal passthrough that can target any host.
+  const auth = await getApiKeyAuth(env, request);
+  if (auth) {
+    return proxyNative(
+      proxyContext(env, request),
+      {
+        tokenId: auth.token.id,
+        tokenName: auth.token.name,
+        userId: auth.userId,
+      },
+      request,
+      { record: false },
+    );
+  }
+  // Without one, answer from the cached probe of the default host only, so
+  // anonymous callers cannot pick a host, enumerate names, or flood a machine.
+  const health = await checkUpstreamHealth(
+    env,
+    defaultUpstream(getUpstreams(env)),
+  );
+  const ok = health.ok;
+  return jsonResponse(
+    ok ? { status: "ok" } : { status: "unavailable" },
+    ok ? 200 : 503,
+    {
+      "cache-control": "no-store",
+    },
+  );
 });
 add(
   "get",
@@ -262,6 +293,15 @@ add("get", "/api/auth/status", async ({ request }) => {
 add("post", "/api/auth/setup", async ({ request }) => {
   const env = appEnv(request);
   const body = await readJsonObject(request);
+  if (!(await setupTokenMatches(env, stringField(body, "setupToken")))) {
+    throw new HttpError(
+      403,
+      env.SETUP_TOKEN
+        ? "Invalid setup token"
+        : "Setup is disabled until the SETUP_TOKEN secret is set",
+      { code: "invalid_setup_token" },
+    );
+  }
   const email = validateEmail(
     stringField(body, "email", { required: true }) ?? "",
   );
@@ -498,6 +538,7 @@ add("post", "/api/tokens/short-lived", async ({ request }) => {
   const env = appEnv(request);
   const body = await readJsonObject(request);
   let userId: string | null = null;
+  let parent: { id: string; expiresAt: number | null } | null = null;
   const session = await getSessionAuth(env, request);
   if (session) {
     assertSameOrigin(request);
@@ -517,6 +558,7 @@ add("post", "/api/tokens/short-lived", async ({ request }) => {
       );
     }
     userId = apiAuth.userId;
+    parent = { id: apiAuth.token.id, expiresAt: apiAuth.token.expires_at };
   }
   const name = stringField(body, "name", { maxLength: 64 }) ?? "Short-lived";
   let ttlSeconds = 3600;
@@ -531,11 +573,16 @@ add("post", "/api/tokens/short-lived", async ({ request }) => {
   } else {
     ttlSeconds = Math.min(ttlSeconds, shortLivedMaxTtlSeconds(env));
   }
-  const expiresAt = Date.now() + ttlSeconds * 1000;
+  // A minted token never outlives the token that minted it.
+  const expiresAt = Math.min(
+    Date.now() + ttlSeconds * 1000,
+    parent?.expiresAt ?? Number.POSITIVE_INFINITY,
+  );
   const created = await createApiToken(env, userId, {
     name,
     expiresAt,
     kind: "short_lived",
+    parentId: parent?.id ?? null,
   });
   return jsonResponse(
     {
