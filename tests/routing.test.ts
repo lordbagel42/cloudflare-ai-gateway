@@ -6,7 +6,7 @@ import { modelMatches } from "../src/upstreams";
 describe("upstream config", () => {
   it("parses upstreams, defaults the first, and validates names", () => {
     const upstreams = parseUpstreams({
-      DB: {} as never,
+      AUTH: {} as never,
       STATS: {} as never,
       UPSTREAMS: JSON.stringify([
         { name: "laptop", url: "http://127.0.0.1:8080/", binding: "LLAMA_VPC" },
@@ -28,18 +28,22 @@ describe("upstream config", () => {
 
   it("rejects invalid configurations", () => {
     expect(() =>
-      parseUpstreams({ DB: {} as never, STATS: {} as never, UPSTREAMS: "[]" }),
+      parseUpstreams({
+        AUTH: {} as never,
+        STATS: {} as never,
+        UPSTREAMS: "[]",
+      }),
     ).toThrow(/no valid upstreams/);
     expect(() =>
       parseUpstreams({
-        DB: {} as never,
+        AUTH: {} as never,
         STATS: {} as never,
         UPSTREAMS: JSON.stringify([{ name: "x", url: "ftp://host" }]),
       }),
     ).toThrow(/Unsupported upstream protocol/);
     expect(() =>
       parseUpstreams({
-        DB: {} as never,
+        AUTH: {} as never,
         STATS: {} as never,
         UPSTREAMS: JSON.stringify([
           { name: "x", url: "http://a" },

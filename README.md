@@ -7,13 +7,13 @@ only make outbound Cloudflare Tunnel connections; the Worker reaches them
 through Workers VPC service bindings.
 
 Built with Elysia 2 (AOT-compiled routes), a SvelteKit dashboard, Scalar
-OpenAPI docs, D1, Durable Objects, and Workers Analytics Engine.
+OpenAPI docs, SQLite Durable Objects, and Workers Analytics Engine.
 
 ```diagram
 ┌──────────────┐  Bearer token   ┌─────────────────────────────┐
 │ SDK / curl / │ ──────────────▶ │  ai.raygen.dev (Worker)     │
 │ web UI       │ ◀────────────── │  Elysia 2 + Svelte UI       │
-└──────────────┘   SSE / JSON    │  D1: users, passkeys, tokens│
+└──────────────┘   SSE / JSON    │  DO: users, passkeys, tokens│
                                  │  DO: request analytics      │
                                  └──────────────┬──────────────┘
                                                 │ Workers VPC binding
@@ -102,15 +102,25 @@ Checks: `pnpm check` runs Biome, `tsc --noEmit`, `svelte-check`, and Vitest.
 
 ## Production setup
 
-### 1. D1 database
+### 1. Storage
 
-```sh
-pnpm exec wrangler d1 create ai-gateway
-```
+Nothing to create. Users, passkeys, sessions, and tokens live in the `AuthStore`
+SQLite Durable Object, and request analytics in `StatsStore`; both create their
+tables on first use. (D1 is not used, so the account's D1 database limit does
+not apply.)
 
-Copy the returned `database_id` into `wrangler.jsonc` (replace
-`replace-with-your-d1-id`). Tables are created automatically on the first
-request; no manual migration is required.
+### Current deployment
+
+| Host                                     | Address              | VPC service                                          | Binding     | Serves                                                                                                                            |
+| ---------------------------------------- | -------------------- | ---------------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Tower RX 550 (LXC 223, llama.cpp router) | `192.168.0.223:8080` | `rx550-llama` `01a29099-2a74-70c3-816a-228eaaa849b0` | `RX550_VPC` | `julia-1`, `d1-omni-600m` (`/v1/systemone`), `qwen3-asr-0.6b` (`/v1/audio/transcriptions`), `qwen3-tts-0.6b` (`/v1/audio/speech`) |
+
+The VPC service rides the existing `optiplex` tunnel
+(`a94c53ea-06e2-47ec-bfba-77bb0a5db5a6`), whose connector already runs on the
+LAN. It has no public hostname for this host; the Worker can reach only
+`192.168.0.223:8080`. To add the old laptop, create a VPC service for it on the
+same tunnel (or a tunnel on the laptop), add its binding and an `UPSTREAMS`
+entry, and redeploy.
 
 ### 2. Private tunnels and Workers VPC services
 
@@ -356,9 +366,9 @@ src/
   proxy.ts        OpenAI/native/audio forwarding and stream metering
   upstreams.ts    VPC fetch, model discovery/routing, health probes
   analytics.ts    usage/TTFT/audio extraction and record writing
-  stats.ts        analytics aggregation and D1/DO SQL helpers
-  store.ts        StatsStore Durable Object
-  db.ts           D1 schema and queries (users, passkeys, sessions, tokens)
+  stats.ts        analytics aggregation and SQL helpers
+  store.ts        AuthStore and StatsStore Durable Objects
+  db.ts           auth schema and queries (users, passkeys, sessions, tokens)
   env.ts          Env and UPSTREAMS parsing
   openapi.ts      OpenAPI 3.1 spec
   docs.ts         Scalar HTML page
@@ -366,7 +376,7 @@ src/
 web/              SvelteKit dashboard (static build to web/build)
 scripts/build-worker.ts  Bun + Elysia AOT build for workerd
 tests/            Vitest unit tests
-wrangler.jsonc    Worker, assets, D1, DO, Analytics Engine, VPC bindings
+wrangler.jsonc    Worker, assets, Durable Objects, Analytics Engine, VPC bindings
 ```
 
 ## Notes

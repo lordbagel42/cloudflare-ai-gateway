@@ -2,7 +2,7 @@ import { app } from "./app";
 import { bindRequestContext } from "./context";
 import type { Env } from "./env";
 
-export { StatsStore } from "./store";
+export { AuthStore, StatsStore } from "./store";
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",

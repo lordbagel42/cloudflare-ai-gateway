@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { RequestRecord } from "./analytics";
+import { SCHEMA as AUTH_SCHEMA, type SqlResult, type SqlValue } from "./db";
 import type { Env } from "./env";
 import {
   collectStats,
@@ -12,6 +13,20 @@ import {
 
 const RETENTION_MS = 180 * 86_400_000;
 const CACHE_TTL_MS = 15_000;
+
+/** Single SQLite-backed Durable Object holding users, passkeys, sessions, and tokens. */
+export class AuthStore extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.storage.sql.exec(AUTH_SCHEMA);
+  }
+
+  query(sql: string, params: SqlValue[]): SqlResult {
+    const cursor = this.ctx.storage.sql.exec(sql, ...params);
+    const rows = cursor.toArray() as SqlResult["rows"];
+    return { rows, changes: cursor.rowsWritten };
+  }
+}
 
 /** Single SQLite-backed Durable Object holding per-request metadata. */
 export class StatsStore extends DurableObject<Env> {

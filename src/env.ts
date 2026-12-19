@@ -1,11 +1,11 @@
-import type { StatsStore } from "./store";
+import type { AuthStore, StatsStore } from "./store";
 
 export interface VpcBinding {
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>;
 }
 
 export interface Env {
-  DB: D1Database;
+  AUTH: DurableObjectNamespace<AuthStore>;
   STATS: DurableObjectNamespace<StatsStore>;
   ANALYTICS?: AnalyticsEngineDataset;
   /** JSON array (or name-keyed object) of upstream llama.cpp servers. */

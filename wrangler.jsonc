@@ -34,27 +34,29 @@
       "/load"
     ]
   },
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "ai-gateway",
-      "database_id": "replace-with-your-d1-id"
-    }
-  ],
   "analytics_engine_datasets": [
     { "binding": "ANALYTICS", "dataset": "ai_gateway_requests" }
   ],
   "durable_objects": {
-    "bindings": [{ "name": "STATS", "class_name": "StatsStore" }]
+    "bindings": [
+      { "name": "AUTH", "class_name": "AuthStore" },
+      { "name": "STATS", "class_name": "StatsStore" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["StatsStore"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AuthStore", "StatsStore"] }
+  ],
+  // Private model hosts are reached only through Workers VPC services, which
+  // the optiplex Cloudflare Tunnel carries to the LAN. Nothing is published.
+  //   rx550-llama: 192.168.0.223:8080 (Tower RX 550, llama.cpp router)
+  "vpc_services": [
+    {
+      "binding": "RX550_VPC",
+      "service_id": "01a29099-2a74-70c3-816a-228eaaa849b0",
+      "remote": true
+    }
+  ],
   "vars": {
-    "UPSTREAMS": "[{\"name\":\"laptop\",\"url\":\"http://127.0.0.1:8080\",\"binding\":\"LLAMA_VPC\",\"default\":true},{\"name\":\"rx550\",\"url\":\"http://127.0.0.1:8081\",\"binding\":\"RX550_VPC\",\"audio\":true}]"
+    "UPSTREAMS": "[{\"name\": \"rx550\", \"url\": \"http://rx550-llama:8080\", \"binding\": \"RX550_VPC\", \"default\": true, \"audio\": true}]"
   }
-  // Private model hosts are reached through Workers VPC bindings, never public DNS.
-  // Create each VPC Service once with `wrangler vpc service create` (see README), then add:
-  // "vpc_services": [
-  //   { "binding": "LLAMA_VPC", "service_id": "<laptop-llama-vpc-id>", "remote": true },
-  //   { "binding": "RX550_VPC", "service_id": "<rx550-llama-vpc-id>", "remote": true }
-  // ]
 }

@@ -1,4 +1,5 @@
 import type { Env } from "./env";
+import type { AuthStore } from "./store";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
@@ -113,25 +114,48 @@ export interface TokenAuthRow extends TokenRow {
   parent_revoked_at: number | null;
 }
 
-let schemaReady: Promise<void> | undefined;
+export type SqlValue = string | number | null;
 
-/** Returns D1 after ensuring tables exist; runs once per isolate. */
-export async function db(env: Env): Promise<D1Database> {
-  if (!schemaReady) {
-    const statements = SCHEMA.split(";")
-      .map((statement) => statement.trim())
-      .filter(Boolean);
-    schemaReady = env.DB.batch(
-      statements.map((statement) => env.DB.prepare(statement)),
-    )
-      .then(() => {})
-      .catch((error) => {
-        schemaReady = undefined;
-        throw error;
-      });
+export interface SqlResult {
+  rows: Record<string, SqlValue | ArrayBuffer>[];
+  changes: number;
+}
+
+/**
+ * A prepared statement with the D1 call shape (`bind`, `first`, `all`, `run`),
+ * executed by the AuthStore Durable Object's SQLite database.
+ */
+class Statement {
+  constructor(
+    private readonly store: DurableObjectStub<AuthStore>,
+    private readonly sql: string,
+    private readonly params: SqlValue[] = [],
+  ) {}
+
+  bind(...params: SqlValue[]): Statement {
+    return new Statement(this.store, this.sql, params);
   }
-  await schemaReady;
-  return env.DB;
+
+  async first<T>(): Promise<T | null> {
+    const result = await this.store.query(this.sql, this.params);
+    return (result.rows[0] as T | undefined) ?? null;
+  }
+
+  async all<T>(): Promise<{ results: T[] }> {
+    const result = await this.store.query(this.sql, this.params);
+    return { results: result.rows as T[] };
+  }
+
+  async run(): Promise<{ meta: { changes: number } }> {
+    const result = await this.store.query(this.sql, this.params);
+    return { meta: { changes: result.changes } };
+  }
+}
+
+/** Users, passkeys, sessions, and tokens live in one SQLite Durable Object. */
+export async function db(env: Env) {
+  const store = env.AUTH.get(env.AUTH.idFromName("auth"));
+  return { prepare: (sql: string) => new Statement(store, sql) };
 }
 
 // Users
