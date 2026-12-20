@@ -6,8 +6,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
+import { Collector } from "./agent";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const BASE = (process.env.GW_URL ?? "https://ai.raygen.dev").replace(/\/$/, "");
 const TOKEN_FILE =
   process.env.GW_TOKEN_FILE ??
@@ -35,6 +36,13 @@ Look closer
 Health
   gw stats [--range ..] [--model m]
   gw live                          llama.cpp slots, KV cache, throughput per host
+  gw hosts [--range 1h|24h|7d|30d] CPU, RAM, GPU, VRAM, temperatures per machine
+
+Host agent (runs on each model host)
+  gw agent [--interval 30]         push system metrics every N seconds
+  gw agent --once [--dry-run]      collect one sample and print it
+  gw agent login                   save a host key (scope.host) from stdin to
+                                   ~/.config/gw/agent-token (or GW_AGENT_TOKEN)
 
 Other
   gw api <path>                    raw GET, prints JSON (e.g. gw api /api/logs?limit=5)
@@ -67,6 +75,9 @@ const { values: opts, positionals } = parseArgs({
     output: { type: "string", short: "o" },
     help: { type: "boolean", short: "h" },
     version: { type: "boolean", short: "v" },
+    interval: { type: "string" },
+    once: { type: "boolean" },
+    "dry-run": { type: "boolean" },
   },
 });
 
@@ -674,6 +685,151 @@ async function audio(id: string, part = "request") {
   console.log(`${file} (${type}, ${num(bytes.length)} bytes)`);
 }
 
+const AGENT_TOKEN_FILE = join(dirname(TOKEN_FILE), "agent-token");
+
+function agentToken(): string {
+  if (process.env.GW_AGENT_TOKEN) return process.env.GW_AGENT_TOKEN.trim();
+  try {
+    return readFileSync(AGENT_TOKEN_FILE, "utf8").trim();
+  } catch {
+    return fail(
+      `no host key. Set GW_AGENT_TOKEN or run: echo <key> | gw agent login\nCreate it on the Tokens page with "Reports metrics as host" set.`,
+    );
+  }
+}
+
+async function push(key: string, sample: unknown): Promise<Json> {
+  const response = await fetch(`${BASE}/api/hosts`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+      "user-agent": `gw/${VERSION}`,
+    },
+    body: JSON.stringify(sample),
+  });
+  const body = (await response.json().catch(() => ({}))) as Json;
+  if (!response.ok) {
+    throw new Error(`${response.status} ${body.error?.message ?? ""}`);
+  }
+  return body;
+}
+
+async function agent() {
+  const collector = new Collector(VERSION);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  if (opts.once) {
+    await sleep(1000);
+    const sample = await collector.sample();
+    print(sample);
+    if (!opts["dry-run"]) {
+      const result = await push(agentToken(), sample).catch((e) =>
+        fail(`${e}`),
+      );
+      console.error(`reported as ${result.host}`);
+    }
+    return;
+  }
+  const key = agentToken();
+  const interval = Math.max(10, Number(opts.interval ?? 30) || 30) * 1000;
+  console.error(
+    `gw agent ${VERSION}: reporting to ${BASE} every ${interval / 1000}s`,
+  );
+  let failures = 0;
+  for (;;) {
+    await sleep(
+      failures ? Math.min(interval * 2 ** failures, 300_000) : interval,
+    );
+    try {
+      await push(key, await collector.sample());
+      if (failures) console.error("reporting again");
+      failures = 0;
+    } catch (error) {
+      failures = Math.min(failures + 1, 4);
+      console.error(`report failed: ${error}`);
+      // A revoked or wrong key will not fix itself; exit so systemd shows it.
+      if (/^Error: 40[13]/.test(String(error))) process.exit(1);
+    }
+  }
+}
+
+async function agentLogin() {
+  const chunks: Buffer[] = [];
+  if (process.stdin.isTTY)
+    process.stderr.write("Paste a host key, then press Enter: ");
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk as Buffer);
+    if (process.stdin.isTTY && chunk.includes(10)) break;
+  }
+  const value = Buffer.concat(chunks).toString("utf8").trim();
+  if (!value) fail("no key on stdin");
+  const collector = new Collector(VERSION);
+  await new Promise((r) => setTimeout(r, 1000));
+  const result = await push(value, await collector.sample()).catch((e) =>
+    fail(`${e}`),
+  );
+  mkdirSync(dirname(AGENT_TOKEN_FILE), { recursive: true });
+  writeFileSync(AGENT_TOKEN_FILE, `${value}\n`, { mode: 0o600 });
+  console.log(`Reporting as ${result.host}; saved to ${AGENT_TOKEN_FILE}`);
+}
+
+const pct = (v: number | null | undefined) =>
+  v == null ? "-" : `${Math.round(v * 100)}%`;
+function bytes(v: number | null | undefined): string {
+  if (v == null) return "-";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let n = v;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
+}
+const deg = (v: number | null | undefined) =>
+  v == null ? "-" : `${Math.round(v)}°C`;
+
+async function hosts() {
+  const data = await getJson(`/api/hosts${query({ range: opts.range })}`);
+  if (opts.json) return print(data);
+  if (!data.hosts.length) {
+    return console.log(
+      dim("No hosts have reported. Run gw agent on a model host."),
+    );
+  }
+  for (const h of data.hosts as Json[]) {
+    const s = h.latest as Json;
+    const peak = (key: string) =>
+      Math.max(
+        ...((h.series[key] as Array<number | null>) ?? []).map((v) => v ?? 0),
+      );
+    console.log(
+      `${bold(h.host)} ${h.online ? green("online") : red("offline")} ${dim(`last ${time(s.ts)} · ${s.os ?? ""} · up ${Math.round((s.uptime ?? 0) / 3600)}h`)}`,
+    );
+    console.log(
+      `  cpu ${pct(s.cpu)} of ${s.cores ?? "?"} cores · load ${s.load1?.toFixed(2) ?? "-"} · ${deg(s.cpuTemp)} · peak ${pct(peak("cpuMax"))} (${data.range})`,
+    );
+    console.log(
+      `  ram ${bytes(s.memUsed)} / ${bytes(s.memTotal)} · swap ${bytes(s.swapUsed)} / ${bytes(s.swapTotal)} · peak ${bytes(peak("memUsedMax"))}`,
+    );
+    for (const g of s.gpus as Json[]) {
+      console.log(
+        `  gpu ${g.name}: ${pct(g.util)} · vram ${bytes(g.vramUsed)} / ${bytes(g.vramTotal)} · ${deg(g.temp)} · ${g.power != null ? `${Math.round(g.power)}W` : "-"}${g.powerLimit ? ` of ${Math.round(g.powerLimit)}W` : ""}${g.fan != null ? ` · fan ${pct(g.fan)}` : ""}`,
+      );
+    }
+    console.log(
+      `  disk ${bytes(s.diskUsed)} / ${bytes(s.diskTotal)} · net ↓${bytes(s.netRx)}/s ↑${bytes(s.netTx)}/s`,
+    );
+    if (s.procs?.length) {
+      console.log(
+        dim(
+          `  top memory: ${(s.procs as Json[]).map((p) => `${p.name} ${bytes(p.rss)}`).join(", ")}`,
+        ),
+      );
+    }
+  }
+}
+
 async function login() {
   const chunks: Buffer[] = [];
   if (process.stdin.isTTY)
@@ -727,6 +883,10 @@ async function main() {
     }
     case "login":
       return login();
+    case "hosts":
+      return hosts();
+    case "agent":
+      return args[0] === "login" ? agentLogin() : agent();
     case "whoami": {
       await getJson("/api/traces?limit=1");
       return console.log(`${BASE}: token works and can read logs`);

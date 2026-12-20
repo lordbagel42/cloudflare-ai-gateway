@@ -422,6 +422,28 @@ gw audio <request-id> request -o turn.wav
 gw tail --status error
 ```
 
+Each model host also runs `gw agent`, which pushes CPU, RAM, swap, GPU
+utilization, VRAM, temperature and power (nvidia-smi or amdgpu sysfs), disk,
+network, and the biggest processes every 30 seconds to `POST /api/hosts`, using
+a key whose scope names the host (`"host": "legion"`). The Hosts page, `gw
+hosts`, and the MCP `get_host_metrics` tool read it back (30-day retention).
+Run it as a service:
+
+```ini
+# ~/.config/systemd/user/gw-agent.service  (then: systemctl --user enable --now gw-agent; loginctl enable-linger)
+[Unit]
+Description=gw agent: report system metrics to ai.raygen.dev
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/gw agent
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+```
+
 The same reads are an MCP server at `POST /mcp` (Streamable HTTP, JSON
 responses, `Authorization: Bearer <key>`). `skills/gateway-observability`
 teaches an agent the debugging workflow.
@@ -439,6 +461,7 @@ src/
   trace.ts        per-request spans and OTLP JSON parsing
   traces.ts       span storage and trace queries
   audio.ts        audio extraction and R2 storage
+  hosts.ts        host system metrics storage and series
   mcp.ts          MCP server over the read API
   upstreams.ts    VPC fetch, model discovery/routing, health probes
   analytics.ts    usage/TTFT/audio extraction and record writing
@@ -450,7 +473,7 @@ src/
   docs.ts         Scalar HTML page
   crypto.ts/http.ts/context.ts
 web/              SvelteKit dashboard (static build to web/build)
-cli/gw.ts         gw CLI (bundled to web/build/gw.mjs) and install.sh
+cli/gw.ts         gw CLI and host agent (cli/agent.ts), bundled to web/build/gw.mjs, and install.sh
 skills/           Amp skill for debugging with gw
 scripts/build-worker.ts  Bun + Elysia AOT build for workerd
 scripts/build-cli.ts     Bun build of the gw CLI

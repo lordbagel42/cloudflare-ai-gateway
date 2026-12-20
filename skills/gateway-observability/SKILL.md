@@ -12,7 +12,7 @@ ai.raygen.dev records every request it proxies: status, latency, time to first t
 
 1. If `gw` is missing, install it (needs Node 18+): `curl -fsSL https://ai.raygen.dev/install.sh | sh`, then make sure `~/.local/bin` is on PATH.
 2. `gw` reads its key from `GW_TOKEN` (set from Amp secrets in orbs) or `~/.config/gw/token` (saved by `echo <key> | gw login`). Check it with `gw whoami`. A 403 means the key lacks log access; ask raygen for one, never print or commit a key.
-3. Without a shell, the same data is on the MCP server `https://ai.raygen.dev/mcp` (Streamable HTTP, `Authorization: Bearer <key>`), with tools `search_logs`, `get_request`, `list_runs`, `get_run`, `list_traces`, `get_trace`, `get_stats`, `get_live_metrics`, and `get_audio`.
+3. Without a shell, the same data is on the MCP server `https://ai.raygen.dev/mcp` (Streamable HTTP, `Authorization: Bearer <key>`), with tools `search_logs`, `get_request`, `list_runs`, `get_run`, `list_traces`, `get_trace`, `get_stats`, `get_live_metrics`, `get_host_metrics`, and `get_audio`.
 
 ## Find the evidence
 
@@ -23,6 +23,7 @@ Start from whatever you were given and narrow down:
 - A request ID from a response header (`x-gateway-request-id`) or log: `gw log <req-id>`.
 - A trace ID (`x-gateway-trace-id` or the client's own traceparent): `gw trace <trace-id>`. `gw trace` also accepts a request ID.
 - Something happening now: `gw tail` (same filters as `gw logs`), and `gw live` for slot use, KV cache, and queue depth on each llama.cpp host.
+- The machine itself: `gw hosts --range 1h` shows each model host's CPU, RAM, swap, GPU utilization, VRAM, temperatures, power, and biggest processes, now and peaks over the range. Check it when a request was slow, a model failed to load, or output stalled: full VRAM, swapping, or a GPU near 90°C usually explain it.
 
 ## Read it
 
