@@ -6,19 +6,9 @@ import {
   StreamMeter,
 } from "./analytics";
 import { clientLabel, randomId } from "./crypto";
-import {
-  defaultUpstream,
-  type Env,
-  findUpstream,
-  type UpstreamConfig,
-} from "./env";
+import type { Env, UpstreamConfig } from "./env";
 import { HttpError, jsonResponse } from "./http";
-import {
-  fetchUpstream,
-  getUpstreams,
-  listAllModels,
-  resolveUpstream,
-} from "./upstreams";
+import { fetchUpstream, listAllModels, resolveUpstream } from "./upstreams";
 
 export interface ProxyContext {
   env: Env;
@@ -491,19 +481,6 @@ export async function proxyNative(
     upstreamName = url.searchParams.get("upstream");
     url.searchParams.delete("upstream");
   }
-  const upstreams = getUpstreams(ctx.env);
-  let upstream: UpstreamConfig;
-  if (upstreamName) {
-    const found = findUpstream(upstreams, upstreamName);
-    if (!found) {
-      throw new HttpError(404, `Unknown upstream: ${upstreamName}`, {
-        code: "upstream_not_found",
-      });
-    }
-    upstream = found;
-  } else {
-    upstream = defaultUpstream(upstreams);
-  }
   const forwardedPath = options.pathOverride ?? `${url.pathname}${url.search}`;
   const method = request.method.toUpperCase();
   let body: ArrayBuffer | undefined;
@@ -512,6 +489,21 @@ export async function proxyNative(
     body = await request.arrayBuffer();
     requestBytes = body.byteLength;
   }
+  // llama.cpp router mode selects the model by ?model= or the JSON body, so
+  // the gateway routes native calls to the host that serves that model.
+  let model = url.searchParams.get("model");
+  if (!model && body && requestBytes <= MAX_JSON_BYTES) {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const value = (parsed as { model?: unknown }).model;
+        if (typeof value === "string" && value) model = value;
+      }
+    } catch {
+      // Not JSON: route to the default upstream.
+    }
+  }
+  const { upstream } = await resolveUpstream(ctx.env, { model, upstreamName });
   const headers = gatewayHeaders(request, upstream, requestId);
   const base: BaseFinalizeArgs = {
     env: ctx.env,
@@ -522,7 +514,7 @@ export async function proxyNative(
     upstream,
     gatewayPath: url.pathname,
     endpointKind: "native",
-    model: null,
+    model,
     stream: (request.headers.get("accept") ?? "").includes("text/event-stream"),
     requestBytes,
     startedAt,
