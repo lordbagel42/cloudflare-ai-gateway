@@ -353,8 +353,12 @@ request/response bytes, audio seconds, auth kind, tool calls, and agent run.
 It also captures the request headers (without `authorization`, `cookie`,
 `x-api-key`, `proxy-authorization`, or `x-setup-token`), the request body, and
 the response body (the raw SSE stream for streamed responses). Audio uploads
-keep their form fields and a description of each file; binary bodies are
-described, not stored. Each captured body is cut at 3M characters.
+keep their form fields and a description of each file in the body; the audio
+itself (uploads, raw `audio/*` bodies, `input_audio` parts, and audio
+responses) goes to the R2 bucket `ai-gateway-audio`, which deletes objects
+after 180 days. Each captured body is cut at 3M characters. Requests the
+gateway refuses (bad key, scope, budget, rate) are logged too, with the
+refusal as their error type.
 
 Records go to:
 
@@ -393,6 +397,35 @@ has not been idle for 30 minutes, so rerunning the same prompt starts a new
 run. `GET /api/runs` lists runs and `GET /api/runs/{runId}` returns one run's
 transcript.
 
+## Observability: traces, gw CLI, and MCP
+
+Every proxied request is an OpenTelemetry trace with spans for `auth`,
+`route`, `scope.check`, `upstream.request` (until the host's response
+headers), and `upstream.response` (generation), under a root span carrying
+gen_ai attributes and a `first_token` event. Responses carry
+`x-gateway-trace-id` and `traceparent`. A client that sends its own
+`traceparent` joins the trace, and spans it exports to `POST /v1/traces`
+(OTLP/HTTP JSON, any API key) show up in the same waterfall on the Traces page.
+
+Logs, runs, traces, stats, live metrics, and stored audio are readable by a
+dashboard session or by an API key with **Can read logs** (scope
+`"observability": true`) for tools and agents:
+
+```bash
+curl -fsSL https://ai.raygen.dev/install.sh | sh   # installs gw to ~/.local/bin (Node 18+)
+echo "$KEY" | gw login                             # or export GW_TOKEN
+gw runs -q "why did it stall" --range 7d
+gw run <run-id>          # the conversation, with reasoning and tool calls
+gw log <request-id>      # bodies, headers, trace, stored audio
+gw trace <trace-id>      # span waterfall
+gw audio <request-id> request -o turn.wav
+gw tail --status error
+```
+
+The same reads are an MCP server at `POST /mcp` (Streamable HTTP, JSON
+responses, `Authorization: Bearer <key>`). `skills/gateway-observability`
+teaches an agent the debugging workflow.
+
 ## Repository layout
 
 ```
@@ -403,6 +436,10 @@ src/
   passkeys.ts     WebAuthn registration and authentication
   proxy.ts        OpenAI/native/audio forwarding, stream metering, capture
   runs.ts         agent run grouping, run list, and transcript rebuild
+  trace.ts        per-request spans and OTLP JSON parsing
+  traces.ts       span storage and trace queries
+  audio.ts        audio extraction and R2 storage
+  mcp.ts          MCP server over the read API
   upstreams.ts    VPC fetch, model discovery/routing, health probes
   analytics.ts    usage/TTFT/audio extraction and record writing
   stats.ts        analytics aggregation and SQL helpers
@@ -413,7 +450,10 @@ src/
   docs.ts         Scalar HTML page
   crypto.ts/http.ts/context.ts
 web/              SvelteKit dashboard (static build to web/build)
+cli/gw.ts         gw CLI (bundled to web/build/gw.mjs) and install.sh
+skills/           Amp skill for debugging with gw
 scripts/build-worker.ts  Bun + Elysia AOT build for workerd
+scripts/build-cli.ts     Bun build of the gw CLI
 tests/            Vitest unit tests
 wrangler.jsonc    Worker, assets, Durable Objects, Analytics Engine, VPC bindings
 ```

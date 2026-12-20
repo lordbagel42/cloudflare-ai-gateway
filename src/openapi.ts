@@ -36,6 +36,8 @@ const jsonResponse = (description: string, schema: unknown) => ({
 const inferenceSecurity = [{ bearerAuth: [] }, { apiKeyAuth: [] }];
 
 const sessionSecurity = [{ cookieAuth: [] }];
+// Read-only observability routes also accept an API key with scope.observability.
+const observerSecurity = [...sessionSecurity, ...inferenceSecurity];
 
 export const openApiSpec = {
   openapi: "3.1.0",
@@ -66,6 +68,11 @@ export const openApiSpec = {
       description: "API token management and short-lived token minting",
     },
     { name: "Analytics", description: "Request logs and usage analytics" },
+    {
+      name: "Observability",
+      description:
+        "OpenTelemetry traces, stored audio, and the MCP server for debugging agents",
+    },
     { name: "Upstreams", description: "Configured upstream health and models" },
     { name: "System", description: "Gateway health and documentation" },
   ],
@@ -223,6 +230,11 @@ export const openApiSpec = {
             type: "array",
             items: { type: "string" },
             description: "Client IPs or IPv4 CIDR ranges",
+          },
+          observability: {
+            type: "boolean",
+            description:
+              "Lets this key read logs, runs, traces, stats, live metrics, stored audio, and the /mcp server. Captured prompts and audio are included.",
           },
         },
       },
@@ -1294,7 +1306,7 @@ export const openApiSpec = {
       get: {
         tags: ["Analytics"],
         summary: "Usage and request analytics",
-        security: sessionSecurity,
+        security: observerSecurity,
         parameters: [
           {
             name: "range",
@@ -1346,7 +1358,7 @@ export const openApiSpec = {
         summary: "Live llama.cpp metrics and slot state from every host",
         description:
           "Parsed llamacpp:* counters from /metrics and per-slot context use from /slots, per upstream and loaded router model. Unloaded router models are listed but not woken.",
-        security: sessionSecurity,
+        security: observerSecurity,
         responses: {
           "200": jsonResponse("Live metrics", { type: "object" }),
           "401": errorResponse,
@@ -1383,7 +1395,7 @@ export const openApiSpec = {
       get: {
         tags: ["Analytics"],
         summary: "Filtered request log with a volume series",
-        security: sessionSecurity,
+        security: observerSecurity,
         parameters: [
           {
             name: "range",
@@ -1462,7 +1474,7 @@ export const openApiSpec = {
       get: {
         tags: ["Analytics"],
         summary: "One request's metadata and captured headers and bodies",
-        security: sessionSecurity,
+        security: observerSecurity,
         parameters: [
           {
             name: "requestId",
@@ -1495,7 +1507,7 @@ export const openApiSpec = {
         summary: "Agent runs with any request in the range",
         description:
           "Chat and Responses requests group into runs by x-agent-run-id, an agent's session header (Claude Code, OpenCode, Codex, pi), prompt_cache_key, or else a hash of the system prompt and first user message.",
-        security: sessionSecurity,
+        security: observerSecurity,
         parameters: [
           {
             name: "range",
@@ -1544,7 +1556,7 @@ export const openApiSpec = {
         tags: ["Analytics"],
         summary:
           "One run: steps with new input, reasoning, output, and tool calls with results",
-        security: sessionSecurity,
+        security: observerSecurity,
         parameters: [
           {
             name: "runId",
@@ -1563,11 +1575,152 @@ export const openApiSpec = {
         },
       },
     },
+    "/api/traces": {
+      get: {
+        tags: ["Observability"],
+        summary: "Traces with any span in the range, newest first",
+        security: observerSecurity,
+        parameters: [
+          {
+            name: "range",
+            in: "query",
+            schema: {
+              type: "string",
+              enum: ["1h", "24h", "7d", "30d", "all"],
+              default: "24h",
+            },
+          },
+          {
+            name: "q",
+            in: "query",
+            description:
+              "Matches span names, attributes, trace ID, or request ID.",
+            schema: { type: "string" },
+          },
+          { name: "service", in: "query", schema: { type: "string" } },
+          {
+            name: "errors",
+            in: "query",
+            description: "true for traces with an error span.",
+            schema: { type: "string" },
+          },
+          { name: "minMs", in: "query", schema: { type: "integer" } },
+          {
+            name: "limit",
+            in: "query",
+            schema: {
+              type: "integer",
+              minimum: 1,
+              maximum: 1000,
+              default: 200,
+            },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Trace summaries", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+          "403": errorResponse,
+        },
+      },
+    },
+    "/api/traces/{id}": {
+      get: {
+        tags: ["Observability"],
+        summary: "One trace's spans and requests, by trace ID or request ID",
+        security: observerSecurity,
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Trace", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+          "403": errorResponse,
+          "404": errorResponse,
+        },
+      },
+    },
+    "/api/logs/{requestId}/audio/{part}": {
+      get: {
+        tags: ["Observability"],
+        summary: "Download audio stored with a request (kept 180 days)",
+        security: observerSecurity,
+        parameters: [
+          {
+            name: "requestId",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+          {
+            name: "part",
+            in: "path",
+            required: true,
+            description:
+              "request, response, or request-N when a request held several clips",
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Audio bytes",
+            content: {
+              "audio/*": { schema: { type: "string", format: "binary" } },
+            },
+          },
+          "401": errorResponse,
+          "403": errorResponse,
+          "404": errorResponse,
+        },
+      },
+    },
+    "/v1/traces": {
+      post: {
+        tags: ["Observability"],
+        summary: "Ingest OTLP/HTTP JSON spans from a client",
+        description:
+          "Send traceparent on gateway requests and export your spans here; they join the gateway's spans in one trace. JSON encoding only, up to 8 MB.",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("Accepted", { type: "object" }),
+          "401": errorResponse,
+          "415": errorResponse,
+        },
+      },
+    },
+    "/mcp": {
+      post: {
+        tags: ["Observability"],
+        summary:
+          "MCP server (Streamable HTTP, JSON responses) for debugging agents",
+        description:
+          "Tools: search_logs, get_request, list_runs, get_run, list_traces, get_trace, get_stats, get_live_metrics, get_audio. Needs a key with scope.observability.",
+        security: inferenceSecurity,
+        requestBody: jsonBody({ type: "object", additionalProperties: true }),
+        responses: {
+          "200": jsonResponse("JSON-RPC response", { type: "object" }),
+          "202": { description: "Notification accepted" },
+          "401": errorResponse,
+          "403": errorResponse,
+        },
+      },
+    },
     "/api/upstreams": {
       get: {
         tags: ["Upstreams"],
         summary: "Upstream health and models",
-        security: sessionSecurity,
+        security: observerSecurity,
         responses: {
           "200": jsonResponse("Upstreams", {
             type: "object",
