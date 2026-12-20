@@ -342,6 +342,20 @@ export function extractResponseJson(
   };
 }
 
+/** Substrings of stream events that hold usage, stop reasons, or tool calls. */
+const MARKERS = [
+  '"usage"',
+  '"timings"',
+  "tool_calls",
+  "function_call",
+  '"finish_reason":"',
+  '"stop_reason"',
+  "response.completed",
+  "response.output_item",
+  "message_delta",
+  "content_block_start",
+];
+
 /** Accumulates usage and TTFT from an SSE stream without buffering the body. */
 export class StreamMeter {
   usage: Usage = emptyUsage();
@@ -363,6 +377,11 @@ export class StreamMeter {
     this.buffer = lines.pop() ?? "";
     if (this.buffer.length > 1_000_000) this.buffer = "";
     for (const line of lines) this.scanLine(line, elapsedMs);
+  }
+
+  /** Decode time llama.cpp reported, from the first token to the last. */
+  get decodeMs(): number | undefined {
+    return this.timings?.predicted_ms;
   }
 
   finish(elapsedMs: number): MeterResult {
@@ -408,6 +427,16 @@ export class StreamMeter {
     if (!trimmed.startsWith("data:")) return;
     const payload = trimmed.slice(5).trim();
     if (!payload || payload === "[DONE]") return;
+    // Most events are one token of text; parse only those that can carry
+    // something the meter has not seen yet.
+    if (
+      this.model !== undefined &&
+      this.ttftMs !== undefined &&
+      (this.reasoned || !payload.includes("reasoning")) &&
+      !MARKERS.some((marker) => payload.includes(marker))
+    ) {
+      return;
+    }
     let event: unknown;
     try {
       event = JSON.parse(payload);

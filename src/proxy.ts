@@ -282,6 +282,8 @@ interface FinalizeArgs {
   capture?: RequestCapture;
   responseBody?: string | null;
   responseTruncated?: boolean;
+  /** Duration when the end was measured more precisely than "now". */
+  ms?: number;
 }
 
 type BaseFinalizeArgs = Omit<
@@ -314,7 +316,8 @@ function finalizeRequest(args: FinalizeArgs): void {
       stream: args.stream,
       status: args.status,
       errorType: args.errorType,
-      ms: Math.max(0, Math.round(performance.now() - args.startedAt)),
+      ms:
+        args.ms ?? Math.max(0, Math.round(performance.now() - args.startedAt)),
       requestBytes: args.requestBytes,
       responseBytes: args.responseBytes,
       authKind: args.authKind,
@@ -386,71 +389,17 @@ async function relayResponse(
   const isEventStream = contentType.toLowerCase().includes("text/event-stream");
 
   if (isEventStream && response.body) {
-    const meter = new StreamMeter();
-    const reader = response.body.getReader();
-    const startedAt = base.startedAt;
-    const captureDecoder = new TextDecoder();
-    let captured = "";
-    let captureTruncated = false;
-    let finalized = false;
-    const finalize = (errorType: string | null) => {
-      if (finalized) return;
-      finalized = true;
-      const meterResult = meter.finish(
-        Math.round(performance.now() - startedAt),
-      );
-      if (options.record) {
-        if (!captureTruncated) captured += captureDecoder.decode();
-        finalizeRequest({
-          ...base,
-          status: response.status,
-          errorType:
-            errorType ??
-            (response.status >= 400 ? `http_${response.status}` : null),
-          responseBytes: meter.responseBytes,
-          meter: { ...meterResult, usage: meter.usage },
-          responseBody: captured || null,
-          responseTruncated: captureTruncated,
-        });
-      }
-    };
-    const stream = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const { done, value } = await reader.read();
-          if (done) {
-            finalize(null);
-            controller.close();
-            return;
-          }
-          if (value) {
-            meter.push(value, Math.round(performance.now() - startedAt));
-            if (options.record && !captureTruncated) {
-              captured += captureDecoder.decode(value, { stream: true });
-              if (captured.length > MAX_CAPTURE_CHARS) {
-                captured = captured.slice(0, MAX_CAPTURE_CHARS);
-                captureTruncated = true;
-              }
-            }
-            controller.enqueue(value);
-          }
-        } catch (error) {
-          finalize("stream_error");
-          controller.error(error);
-        }
-      },
-      async cancel(reason) {
-        finalize("client_aborted");
-        try {
-          await reader.cancel(reason);
-        } catch {
-          // Client is already gone.
-        }
-      },
-    });
     headers.set("cache-control", "no-cache");
     headers.set("x-accel-buffering", "no");
-    return new Response(stream, { status: response.status, headers });
+    if (!options.record)
+      return new Response(response.body, { status: response.status, headers });
+    // The client gets one branch untouched, so the runtime relays it without
+    // running JavaScript per token. The other branch is read in batches and
+    // metered and captured once at the end: handling each token in JS cost
+    // ~0.2 ms, which a long reasoning stream turned into seconds of CPU.
+    const [client, metered] = response.body.tee();
+    base.waitUntil(meterEventStream(base, response.status, metered));
+    return new Response(client, { status: response.status, headers });
   }
 
   let body: ArrayBuffer;
@@ -500,6 +449,75 @@ async function relayResponse(
     });
   }
   return new Response(body, { status: response.status, headers });
+}
+
+const METER_BATCH_MS = 250;
+const IDLE_MARK = Symbol("idle");
+const IDLE = () =>
+  new Promise<typeof IDLE_MARK>((resolve) => setTimeout(resolve, 0, IDLE_MARK));
+
+async function meterEventStream(
+  base: BaseFinalizeArgs,
+  status: number,
+  body: ReadableStream<Uint8Array>,
+): Promise<void> {
+  const meter = new StreamMeter();
+  const elapsed = () => Math.round(performance.now() - base.startedAt);
+  let errorType: string | null = status >= 400 ? `http_${status}` : null;
+  // Chunks are only collected here and parsed once at the end; parsing
+  // every token as it arrives cost seconds of CPU on long streams.
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    const reader = body.getReader();
+    // The first chunk is awaited directly so time to first token is exact.
+    let pending = reader.read();
+    await pending;
+    meter.ttftMs = elapsed();
+    for (;;) {
+      // Waking once per token is what costs CPU, so when nothing is queued
+      // the meter sleeps and lets the tee buffer chunks, then drains them.
+      let next = await Promise.race([pending, IDLE()]);
+      if (next === IDLE_MARK) {
+        await new Promise((resolve) => setTimeout(resolve, METER_BATCH_MS));
+        next = await pending;
+      }
+      const { done, value } = next as ReadableStreamReadResult<Uint8Array>;
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+      pending = reader.read();
+    }
+  } catch {
+    errorType = base.request.signal.aborted ? "client_aborted" : "stream_error";
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  meter.push(bytes, elapsed());
+  // One decode of the whole stream for the run capture, at the end.
+  const captured = bodyText(bytes.buffer, "text/event-stream");
+  // Batched reads notice the end up to METER_BATCH_MS late; llama.cpp's own
+  // decode time places it exactly.
+  const drained = elapsed();
+  const decodeMs = meter.decodeMs;
+  const ms =
+    decodeMs !== undefined && meter.ttftMs !== undefined
+      ? Math.min(drained, Math.round(meter.ttftMs + decodeMs))
+      : drained;
+  finalizeRequest({
+    ...base,
+    status,
+    errorType,
+    ms,
+    responseBytes: meter.responseBytes,
+    meter: { ...meter.finish(ms), usage: meter.usage },
+    responseBody: captured?.slice(0, MAX_CAPTURE_CHARS) ?? null,
+    responseTruncated: (captured?.length ?? 0) > MAX_CAPTURE_CHARS,
+  });
 }
 
 export async function proxyJsonInference(
