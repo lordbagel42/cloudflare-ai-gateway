@@ -17,6 +17,7 @@ import { fmt } from "#lib/charts";
 import Icon from "#lib/components/Icon.svelte";
 import RangePicker from "#lib/components/RangePicker.svelte";
 import TimeChart from "#lib/components/TimeChart.svelte";
+import TraceWaterfall from "#lib/components/TraceWaterfall.svelte";
 import { setRange, timeRange } from "#lib/range.svelte";
 
 const FILTERS = ["q", "status", "model", "upstream", "key", "endpoint", "stream", "minMs"] as const;
@@ -352,7 +353,22 @@ async function copy(text: string) {
             <dt>Request size</dt><dd>{formatBytes(selected.requestBytes)}</dd>
             <dt>Response size</dt><dd>{formatBytes(selected.responseBytes)}</dd>
             {#if selected.runId}<dt>Agent run</dt><dd><a class="link" href="/runs?id={selected.runId}">{selected.runId}</a></dd>{/if}
+            {#if selected.traceId}<dt>Trace</dt><dd><a class="link mono" href="/traces?id={selected.traceId}">{selected.traceId.slice(0, 16)}…</a></dd>{/if}
           </dl>
+
+          {#each selected.audio ?? [] as clip (clip.key)}
+            <div class="audio-clip">
+              <div class="faint">{clip.part === "response" ? "Generated audio" : "Audio sent"} · {formatBytes(clip.bytes)}</div>
+              <audio controls preload="none" src="/api/logs/{encodeURIComponent(selected.requestId)}/audio/{clip.part}"></audio>
+            </div>
+          {/each}
+
+          {#if payload?.trace}
+            <div class="captured">
+              <div class="trace-label">Trace</div>
+              <TraceWaterfall spans={payload.trace.spans} />
+            </div>
+          {/if}
 
           {#if payload}
             {#each [{ label: "Request headers", text: payload.requestHeaders ? JSON.stringify(payload.requestHeaders, null, 2) : null }, { label: "Request body", text: pretty(payload.requestBody) }, { label: "Response body", text: pretty(payload.responseBody) }] as part}
@@ -373,6 +389,9 @@ async function copy(text: string) {
 
 <style>
   .captured { margin-top: 12px; }
+  .trace-label { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
+  .audio-clip { margin-top: 12px; font-size: 11.5px; display: flex; flex-direction: column; gap: 6px; }
+  .audio-clip audio { width: 100%; height: 32px; }
   .captured summary { cursor: pointer; font-size: 12px; color: var(--text-muted); }
   .captured pre {
     margin: 6px 0 0;

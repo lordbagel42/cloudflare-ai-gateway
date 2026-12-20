@@ -31,6 +31,7 @@ export interface ScopeDraft {
   rpm: string;
   maxOutput: string;
   ips: string;
+  observability: boolean;
 }
 
 export function toDraft(scope: TokenScope | null | undefined): ScopeDraft {
@@ -46,6 +47,7 @@ export function toDraft(scope: TokenScope | null | undefined): ScopeDraft {
     rpm: scope?.rpm ? String(scope.rpm) : "",
     maxOutput: scope?.maxOutputTokens ? String(scope.maxOutputTokens) : "",
     ips: scope?.ips?.join(", ") ?? "",
+    observability: scope?.observability === true,
   };
 }
 
@@ -81,6 +83,7 @@ export function fromDraft(draft: ScopeDraft): TokenScope | null {
   if (maxOutput) scope.maxOutputTokens = maxOutput;
   const ips = list(draft.ips);
   if (ips.length) scope.ips = ips;
+  if (draft.observability) scope.observability = true;
   return Object.keys(scope).length ? scope : null;
 }
 
@@ -100,5 +103,6 @@ export function scopeChips(scope: TokenScope | null): string[] {
   if (scope.rpm) chips.push(`${scope.rpm}/min`);
   if (scope.maxOutputTokens) chips.push(`≤${scope.maxOutputTokens} out`);
   if (scope.ips) chips.push(...scope.ips);
+  if (scope.observability) chips.push("reads logs");
   return chips;
 }

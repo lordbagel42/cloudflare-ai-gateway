@@ -337,7 +337,7 @@ function statusClass(status: TokenInfo["status"]): string {
         </button>
       </form>
       <button type="button" class="link-button scope-toggle" onclick={() => (createLimits = !createLimits)} aria-expanded={createLimits}>
-        {createLimits ? "Remove limits" : "Add limits: models, hosts, endpoints, budgets, rate…"}
+        {createLimits ? "Remove limits and access" : "Limits and access: models, hosts, budgets, rate, log access…"}
       </button>
       {#if createLimits}
         <ScopeEditor bind:draft={createDraft} models={modelIds} upstreams={upstreamNames} />

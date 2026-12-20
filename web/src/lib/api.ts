@@ -38,6 +38,8 @@ export interface TokenScope {
   rpm?: number;
   maxOutputTokens?: number;
   ips?: string[];
+  /** Grant: read logs, runs, traces, and stats (gw CLI, MCP). */
+  observability?: boolean;
 }
 
 export interface TokenCreated {
@@ -218,6 +220,9 @@ export interface StatsRecent {
   runId: string | null;
   turn: number | null;
   truncated: boolean;
+  traceId: string | null;
+  /** Audio kept in R2; play or download from /api/logs/{id}/audio/{part}. */
+  audio: StoredAudio[];
 }
 
 /** Everything the gateway captured for one request. */
@@ -226,6 +231,62 @@ export interface PayloadResponse {
   requestHeaders: Record<string, string> | null;
   requestBody: string | null;
   responseBody: string | null;
+  trace: TraceDetail | null;
+}
+
+export interface StoredAudio {
+  part: string;
+  key: string;
+  contentType: string;
+  bytes: number;
+}
+
+export type AttrValue = string | number | boolean | null;
+
+export interface Span {
+  traceId: string;
+  spanId: string;
+  parentSpanId: string | null;
+  requestId?: string | null;
+  name: string;
+  service: string;
+  start: number;
+  end: number;
+  status: "ok" | "error" | "unset";
+  statusMessage?: string | null;
+  attributes: Record<string, AttrValue>;
+  events: Array<{
+    name: string;
+    time: number;
+    attributes?: Record<string, AttrValue>;
+  }>;
+}
+
+export interface TraceDetail {
+  traceId: string;
+  start: number;
+  durationMs: number;
+  spans: Span[];
+  requests: StatsRecent[];
+}
+
+export interface TraceSummary {
+  traceId: string;
+  start: number;
+  durationMs: number;
+  spans: number;
+  errors: number;
+  services: string[];
+  root: string;
+  requests: number;
+  models: string[];
+}
+
+export interface TracesResponse {
+  range: string;
+  since: number;
+  until: number;
+  traces: TraceSummary[];
 }
 
 export interface RunRow {

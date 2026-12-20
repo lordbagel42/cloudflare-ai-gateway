@@ -38,6 +38,7 @@ const navItems = [
   { href: "/runs", label: "Agent Runs" },
   { href: "/analytics", label: "Analytics" },
   { href: "/logs", label: "Logs" },
+  { href: "/traces", label: "Traces" },
   { href: "/tokens", label: "Tokens" },
   { href: "/upstreams", label: "Upstreams" },
   { href: "/account", label: "Account" },

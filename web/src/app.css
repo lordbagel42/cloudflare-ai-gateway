@@ -1737,3 +1737,13 @@ p {
     grid-template-columns: 1fr;
   }
 }
+
+.observe-grant {
+  align-items: flex-start;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.observe-grant input {
+  margin-top: 3px;
+}
