@@ -37,29 +37,60 @@ export interface StatsSummary {
   requests: number;
   errors: number;
   errorRate: number;
+  successRate: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cachedTokens: number;
+  /** Share of input tokens served from the prompt cache (0–1). */
+  cacheRate: number;
+  avgInputTokens: number;
+  avgOutputTokens: number;
   avgMs: number;
   p50Ms: number;
   p95Ms: number;
+  p99Ms: number;
   avgTtftMs: number;
   p50TtftMs: number;
   p95TtftMs: number;
+  p99TtftMs: number;
   avgTokensPerSec: number;
+  p50TokensPerSec: number;
   requestBytes: number;
   responseBytes: number;
   audioSeconds: number;
+  /** Share of requests that streamed their response (0–1). */
+  streamRate: number;
+  /** Summed request duration: how long the model hosts spent serving. */
+  busyMs: number;
+  peakConcurrency: number;
+  uniqueModels: number;
+  uniqueKeys: number;
 }
 
 export interface StatsPoint {
   t: number;
   requests: number;
   errors: number;
+  s2xx: number;
+  s4xx: number;
+  s5xx: number;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens: number;
   avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
   avgTtftMs: number | null;
+  p50TtftMs: number | null;
+  p95TtftMs: number | null;
+  p50TokensPerSec: number | null;
+  requestBytes: number;
+  responseBytes: number;
+  audioSeconds: number;
+  streamed: number;
+  busyMs: number;
+  peakConcurrency: number;
 }
 
 export interface StatsGroup {
@@ -68,8 +99,39 @@ export interface StatsGroup {
   errors: number;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens: number;
   avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
   avgTtftMs: number | null;
+  p50TtftMs: number | null;
+  avgTokensPerSec: number | null;
+  busyMs: number;
+  lastTs: number;
+}
+
+/** Per-bucket values for the top keys of one dimension, plus "other". */
+export interface StatsStack {
+  keys: string[];
+  requests: number[][];
+  tokens: number[][];
+  busyMs: number[][];
+}
+
+export interface HistogramBin {
+  lo: number;
+  hi: number | null;
+  count: number;
+}
+
+export interface ScatterPoint {
+  inputTokens: number;
+  outputTokens: number;
+  ms: number;
+  ttftMs: number | null;
+  tokensPerSec: number | null;
+  model: string | null;
+  status: number;
 }
 
 export interface StatsRecent {
@@ -92,6 +154,7 @@ export interface StatsRecent {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cachedTokens: number;
   tokensPerSec: number | null;
   requestBytes: number;
   responseBytes: number;
@@ -111,8 +174,51 @@ export interface StatsResponse {
   keys: StatsGroup[];
   upstreams: StatsGroup[];
   endpoints: StatsGroup[];
+  clients: StatsGroup[];
+  paths: StatsGroup[];
+  stopReasons: StatsGroup[];
+  errorTypes: StatsGroup[];
+  authKinds: StatsGroup[];
   statuses: Array<{ status: number; count: number }>;
+  stacks: {
+    model: StatsStack;
+    upstream: StatsStack;
+    key: StatsStack;
+    endpoint: StatsStack;
+  };
+  histograms: {
+    latency: HistogramBin[];
+    ttft: HistogramBin[];
+    tokensPerSec: HistogramBin[];
+    inputTokens: HistogramBin[];
+    outputTokens: HistogramBin[];
+  };
+  /** Requests by local weekday (0 = Sunday) and hour, using tzOffset. */
+  heatmap: number[][];
+  scatter: ScatterPoint[];
   recent: StatsRecent[];
+}
+
+export interface LogsResponse {
+  range: string;
+  since: number;
+  until: number;
+  bucketMs: number;
+  total: number;
+  series: Array<{
+    t: number;
+    requests: number;
+    errors: number;
+    inputTokens: number;
+    outputTokens: number;
+  }>;
+  facets: {
+    models: string[];
+    upstreams: string[];
+    keys: string[];
+    endpoints: string[];
+  };
+  rows: StatsRecent[];
 }
 
 export interface UpstreamHealth {

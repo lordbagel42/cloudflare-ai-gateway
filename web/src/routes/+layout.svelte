@@ -35,6 +35,8 @@ async function handleSignOut() {
 
 const navItems = [
   { href: "/", label: "Overview" },
+  { href: "/analytics", label: "Analytics" },
+  { href: "/logs", label: "Logs" },
   { href: "/tokens", label: "Tokens" },
   { href: "/upstreams", label: "Upstreams" },
   { href: "/account", label: "Account" },

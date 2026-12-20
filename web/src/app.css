@@ -667,6 +667,10 @@ p {
   color: var(--text-muted);
 }
 
+.faint {
+  color: var(--text-faint);
+}
+
 .table .faint {
   color: var(--text-faint);
 }
@@ -973,6 +977,307 @@ p {
   border-radius: 2px;
 }
 
+.chart .axis {
+  fill: #707070;
+  font-size: 10px;
+  font-family: var(--mono);
+}
+
+.chart .axis-title {
+  fill: var(--text-faint);
+  font-family: var(--font);
+}
+
+.chart-tooltip .tt-total {
+  border-top: 1px solid var(--border);
+  margin-top: 3px;
+  padding-top: 3px;
+  color: var(--text);
+}
+
+.chart-empty {
+  position: absolute;
+  inset: 0 0 30px 44px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.chart-empty.static {
+  position: static;
+  min-height: 120px;
+}
+
+.chart-card {
+  min-width: 0;
+}
+
+.chart-card .card-header {
+  margin-bottom: 10px;
+}
+
+.chart-card .card-title {
+  font-size: 14px;
+}
+
+.chart-card .card-subtitle {
+  font-size: 12px;
+}
+
+.chart-figure {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  line-height: 1.1;
+}
+
+.chart-figure small {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--text-faint);
+}
+
+.section-title {
+  font-weight: 550;
+  color: var(--text-muted);
+  margin: 12px 0 -4px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.bar-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bar-list li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.bar-list-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: rgba(0, 112, 243, 0.16);
+  border-left: 2px solid #0070f3;
+  border-radius: 5px;
+}
+
+.bar-list-label {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.bar-list-detail {
+  position: relative;
+  color: var(--text-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.bar-list-value {
+  position: relative;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.histogram {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.histogram .chart-empty {
+  inset: 0 0 20px 0;
+}
+
+.histogram-bars {
+  flex: 1;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.histogram-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.histogram-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  text-align: center;
+  height: 14px;
+}
+
+.histogram-bar {
+  border-radius: 3px 3px 0 0;
+  transition: opacity 0.12s;
+}
+
+.histogram-labels {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.histogram-label {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-faint);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.histogram-label.active {
+  color: var(--text);
+}
+
+.heatmap-grid {
+  display: grid;
+  grid-template-columns: 30px repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: center;
+}
+
+.heatmap-day,
+.heatmap-hour {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-faint);
+}
+
+.heatmap-hour {
+  text-align: left;
+  white-space: nowrap;
+}
+
+.heatmap-cell {
+  aspect-ratio: 1;
+  border-radius: 3px;
+  min-height: 10px;
+}
+
+.heatmap-cell:hover {
+  outline: 1px solid var(--text-muted);
+}
+
+.heatmap-foot {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.filter-bar .input,
+.filter-bar select {
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.filter-bar select {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 8px;
+  color: var(--text);
+  max-width: 190px;
+}
+
+.log-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.log-layout.with-detail {
+  grid-template-columns: minmax(0, 1fr) 360px;
+}
+
+.log-row {
+  cursor: pointer;
+}
+
+.table .log-row.selected td {
+  background: var(--panel-3);
+}
+
+.detail-panel {
+  position: sticky;
+  top: 120px;
+}
+
+.detail-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 7px 14px;
+  font-size: 12px;
+  margin: 0;
+}
+
+.detail-list dt {
+  color: var(--text-faint);
+}
+
+.detail-list dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.timing-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--panel-3);
+  margin: 12px 0 4px;
+}
+
 /* ---------- Upstream cards ---------- */
 
 .upstream-card {
@@ -1030,6 +1335,12 @@ p {
 /* ---------- Responsive ---------- */
 
 @media (max-width: 1120px) {
+  .log-layout.with-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .detail-panel {
+    position: static;
+  }
   .stat-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1070,4 +1381,39 @@ p {
     white-space: normal;
     overflow-wrap: anywhere;
   }
+}
+
+.overview-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.timing-seg {
+  display: block;
+  height: 100%;
+}
+
+.follow-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.link-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.link-button:hover {
+  text-decoration: underline;
 }
