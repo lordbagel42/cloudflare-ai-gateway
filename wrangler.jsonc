@@ -19,6 +19,7 @@
       "/healthz",
       "/docs",
       "/openapi.json",
+      "/mcp",
       "/props",
       "/slots",
       "/slots/*",

@@ -26,7 +26,11 @@ import {
   validatePassword,
   verifyPassword,
 } from "./auth";
-import { getRequestContext, waitUntilForRequest } from "./context";
+import {
+  bindRequestContext,
+  getRequestContext,
+  waitUntilForRequest,
+} from "./context";
 import { randomId } from "./crypto";
 import {
   countUsers,
@@ -46,6 +50,7 @@ import { scalarHtml } from "./docs";
 import type { Env } from "./env";
 import { defaultUpstream } from "./env";
 import { HttpError, jsonResponse, readJsonObject, stringField } from "./http";
+import { handleMcp } from "./mcp";
 import { openApiSpec } from "./openapi";
 import {
   passkeyAuthenticationOptions,
@@ -903,6 +908,46 @@ add("get", "/api/live", async ({ request }) => {
   await requireObserver(env, request);
   return jsonResponse(await getLiveMetrics(env));
 });
+
+// MCP server for debugging agents. Tools call the read routes above with
+// the caller's own credentials.
+add("post", "/mcp", async ({ request }) => {
+  const env = appEnv(request);
+  await requireObserver(env, request);
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      },
+      400,
+    );
+  }
+  const { ctx } = getRequestContext(request);
+  const headers = new Headers();
+  for (const name of ["authorization", "x-api-key", "cookie"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  return handleMcp(body, (path) => {
+    const inner = new Request(new URL(path, request.url), { headers });
+    bindRequestContext(inner, env, ctx);
+    return Promise.resolve(app.fetch(inner));
+  });
+});
+add("get", "/mcp", () =>
+  jsonResponse(
+    { error: { message: "Use POST; this server does not stream" } },
+    405,
+    {
+      allow: "POST",
+    },
+  ),
+);
 
 // OpenTelemetry: clients send their own spans (OTLP/HTTP, JSON encoding).
 // A client that also sends traceparent on its model calls gets one trace
