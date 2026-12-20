@@ -26,6 +26,13 @@ import {
   type StatsOptions,
   type StatsResponse,
 } from "./stats";
+import type { Span } from "./trace";
+import {
+  collectTrace,
+  collectTraces,
+  insertSpans,
+  type TracesOptions,
+} from "./traces";
 
 export interface AdmitCheck {
   keyId: string;
@@ -96,6 +103,7 @@ export class StatsStore extends DurableObject<Env> {
       "DELETE FROM requests",
     ).rowsWritten;
     this.ctx.storage.sql.exec("DELETE FROM payloads");
+    this.ctx.storage.sql.exec("DELETE FROM spans");
     this.cache.clear();
     return removed;
   }
@@ -115,10 +123,17 @@ export class StatsStore extends DurableObject<Env> {
         "DELETE FROM payloads WHERE ts < ?",
         now - RETENTION_MS,
       );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM spans WHERE start < ?",
+        now - RETENTION_MS,
+      );
     }
   }
 
-  /** Drops the oldest captured bodies until the database is under budget. */
+  /**
+   * Drops the oldest captured bodies and spans until the database is under
+   * budget, so client spans cannot push out prompts on their own.
+   */
   private evictPayloads(): void {
     const sql = this.ctx.storage.sql;
     for (
@@ -126,10 +141,15 @@ export class StatsStore extends DurableObject<Env> {
       round < 20 && sql.databaseSize > STORAGE_BUDGET_BYTES;
       round++
     ) {
-      const removed = sql.exec(
-        "DELETE FROM payloads WHERE request_id IN (SELECT request_id FROM payloads ORDER BY ts LIMIT ?)",
-        EVICT_BATCH,
-      ).rowsWritten;
+      const removed =
+        sql.exec(
+          "DELETE FROM payloads WHERE request_id IN (SELECT request_id FROM payloads ORDER BY ts LIMIT ?)",
+          EVICT_BATCH,
+        ).rowsWritten +
+        sql.exec(
+          "DELETE FROM spans WHERE rowid IN (SELECT rowid FROM spans ORDER BY start LIMIT ?)",
+          EVICT_BATCH * 4,
+        ).rowsWritten;
       if (removed === 0) break;
     }
   }
@@ -167,7 +187,10 @@ export class StatsStore extends DurableObject<Env> {
     return this.getPrices();
   }
 
-  /** Tokens and requests a key (and any key it minted) used since a time. */
+  /**
+   * Tokens and requests a key (and any key it minted) used since a time.
+   * Refused requests (upstream "-") are logged but never count.
+   */
   usage(
     items: Array<{ keyId: string; since: number }>,
   ): Record<string, { tokens: number; requests: number }> {
@@ -175,9 +198,9 @@ export class StatsStore extends DurableObject<Env> {
     for (const { keyId, since } of items) {
       const [row] = this.exec(
         `SELECT COALESCE(SUM(t), 0) AS t, COALESCE(SUM(n), 0) AS n FROM (
-           SELECT SUM(total_tokens) AS t, COUNT(*) AS n FROM requests WHERE key_id = ? AND ts >= ?
+           SELECT SUM(total_tokens) AS t, COUNT(*) AS n FROM requests WHERE key_id = ? AND ts >= ? AND upstream != '-'
            UNION ALL
-           SELECT SUM(total_tokens), COUNT(*) FROM requests WHERE parent_key_id = ? AND ts >= ?
+           SELECT SUM(total_tokens), COUNT(*) FROM requests WHERE parent_key_id = ? AND ts >= ? AND upstream != '-'
          )`,
         keyId,
         since,
@@ -279,7 +302,24 @@ export class StatsStore extends DurableObject<Env> {
   }
 
   payload(requestId: string) {
-    return collectPayload(this.exec, requestId);
+    const payload = collectPayload(this.exec, requestId);
+    if (!payload) return null;
+    return { ...payload, trace: collectTrace(this.exec, requestId) };
+  }
+
+  traces(options: TracesOptions = {}) {
+    return collectTraces(this.exec, options);
+  }
+
+  trace(id: string) {
+    return collectTrace(this.exec, id);
+  }
+
+  /** Spans a client sent over OTLP. */
+  ingestSpans(spans: Span[]): number {
+    this.ctx.storage.transactionSync(() => insertSpans(this.exec, spans));
+    this.evictPayloads();
+    return spans.length;
   }
 }
 

@@ -1,4 +1,5 @@
 import type { Env } from "./env";
+import type { Span } from "./trace";
 
 /**
  * Per-request metadata (counts, labels, timings, token usage) plus the full
@@ -87,6 +88,19 @@ export interface RequestMeta {
   messages?: number | null;
   run?: RunInfo | null;
   capture?: Capture | null;
+  traceId?: string | null;
+  /** Gateway spans for this request; the root span is first. */
+  spans?: Span[];
+  /** Audio bodies stored in R2. */
+  audio?: StoredAudio[];
+}
+
+export interface StoredAudio {
+  /** "request" (uploaded or input_audio) or "response" (generated speech). */
+  part: string;
+  key: string;
+  contentType: string;
+  bytes: number;
 }
 
 export interface RequestRecord extends RequestMeta {
@@ -554,6 +568,9 @@ export function buildRecord(
     reasoningTokens: meter.reasoningTokens ?? null,
     run: meta.run ?? null,
     capture: meta.capture ?? null,
+    traceId: meta.traceId ?? null,
+    spans: meta.spans,
+    audio: meta.audio,
   };
 }
 

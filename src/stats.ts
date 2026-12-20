@@ -1,4 +1,5 @@
-import type { RequestRecord } from "./analytics";
+import type { RequestRecord, StoredAudio } from "./analytics";
+import { insertSpans } from "./traces";
 
 export function round(value: number, digits = 0): number {
   const factor = 10 ** digits;
@@ -204,6 +205,9 @@ export interface StatsRecent {
   turn: number | null;
   /** A captured body was cut short. */
   truncated: boolean;
+  traceId: string | null;
+  /** Audio bodies stored in R2, downloadable from /api/logs/{id}/audio/{part}. */
+  audio: StoredAudio[];
 }
 
 export interface StatsResponse {
@@ -347,7 +351,24 @@ CREATE TABLE IF NOT EXISTS payloads (
   data TEXT NOT NULL,
   PRIMARY KEY (request_id, part, seq)
 );
-CREATE INDEX IF NOT EXISTS payloads_ts ON payloads (ts);`;
+CREATE INDEX IF NOT EXISTS payloads_ts ON payloads (ts);
+CREATE TABLE IF NOT EXISTS spans (
+  trace_id TEXT NOT NULL,
+  span_id TEXT NOT NULL,
+  parent_span_id TEXT,
+  request_id TEXT,
+  service TEXT NOT NULL,
+  name TEXT NOT NULL,
+  start INTEGER NOT NULL,
+  end INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  status_message TEXT,
+  attributes TEXT,
+  events TEXT,
+  PRIMARY KEY (trace_id, span_id)
+);
+CREATE INDEX IF NOT EXISTS spans_start ON spans (start DESC);
+CREATE INDEX IF NOT EXISTS spans_request ON spans (request_id);`;
 
 /** Columns added after the first release, applied to existing tables. */
 const ADDED_COLUMNS: Array<[string, string]> = [
@@ -366,6 +387,9 @@ const ADDED_COLUMNS: Array<[string, string]> = [
   ["title", "TEXT"],
   ["turn", "INTEGER"],
   ["truncated", "INTEGER NOT NULL DEFAULT 0"],
+  ["trace_id", "TEXT"],
+  /** JSON list of audio stored in R2: [{ part, key, contentType, bytes }]. */
+  ["audio", "TEXT"],
 ];
 
 export function migrate(exec: SqlExec): void {
@@ -377,7 +401,7 @@ export function migrate(exec: SqlExec): void {
       exec(`ALTER TABLE requests ADD COLUMN ${name} ${type}`);
   }
   exec(
-    "CREATE INDEX IF NOT EXISTS requests_parent ON requests (parent_key_id, ts DESC); CREATE INDEX IF NOT EXISTS requests_run ON requests (run_id, ts); CREATE INDEX IF NOT EXISTS requests_run_key ON requests (run_key, ts DESC)",
+    "CREATE INDEX IF NOT EXISTS requests_parent ON requests (parent_key_id, ts DESC); CREATE INDEX IF NOT EXISTS requests_run ON requests (run_id, ts); CREATE INDEX IF NOT EXISTS requests_run_key ON requests (run_key, ts DESC); CREATE INDEX IF NOT EXISTS requests_trace ON requests (trace_id)",
   );
 }
 
@@ -494,8 +518,8 @@ export function insertRecord(exec: SqlExec, record: RequestRecord): void {
       tokens_per_sec, request_bytes, response_bytes, audio_seconds, auth_kind,
       parent_key_id, effort, thinking, messages, tool_calls, tool_names,
       reasoning_tokens, run_id, run_key, session, parent_session, run_name,
-      title, turn, truncated
-    ) VALUES (${new Array(41).fill("?").join(", ")})`,
+      title, turn, truncated, trace_id, audio
+    ) VALUES (${new Array(43).fill("?").join(", ")})`,
     record.ts,
     record.requestId,
     record.keyId,
@@ -537,7 +561,10 @@ export function insertRecord(exec: SqlExec, record: RequestRecord): void {
     record.run?.title ?? null,
     record.run?.turn ?? null,
     record.capture?.truncated ? 1 : 0,
+    record.traceId ?? null,
+    record.audio?.length ? JSON.stringify(record.audio) : null,
   );
+  if (record.spans?.length) insertSpans(exec, record.spans);
   insertPayload(
     exec,
     record,
@@ -597,7 +624,19 @@ export function rowToRecent(row: Record<string, unknown>): StatsRecent {
     runId: row.run_id ? String(row.run_id) : null,
     turn: optNum(row.turn),
     truncated: num(row.truncated) === 1,
+    traceId: typeof row.trace_id === "string" ? row.trace_id : null,
+    audio: parseAudio(row.audio),
   };
+}
+
+function parseAudio(value: unknown): StoredAudio[] {
+  if (typeof value !== "string" || !value) return [];
+  try {
+    const list = JSON.parse(value) as StoredAudio[];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
 }
 
 function average(values: number[]): number {

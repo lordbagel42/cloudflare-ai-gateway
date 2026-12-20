@@ -34,6 +34,8 @@
       "/load"
     ]
   },
+  // Audio sent to or produced by the models, kept 180 days (bucket lifecycle rule).
+  "r2_buckets": [{ "binding": "AUDIO", "bucket_name": "ai-gateway-audio" }],
   "analytics_engine_datasets": [
     { "binding": "ANALYTICS", "dataset": "ai_gateway_requests" }
   ],

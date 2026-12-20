@@ -37,6 +37,11 @@ export interface TokenScope {
   maxOutputTokens?: number;
   /** Client IPs or IPv4 CIDR ranges. */
   ips?: string[];
+  /**
+   * A grant rather than a limit: lets the key read logs, runs, traces, and
+   * stats (the gw CLI and the MCP server). Off unless set.
+   */
+  observability?: boolean;
 }
 
 /** A scope plus the token that owns it, so budgets count the right traffic. */
@@ -127,7 +132,25 @@ export function parseScope(input: unknown): TokenScope | null {
       if (!parseIpRule(ip)) invalid(`Invalid IP or CIDR in scope: ${ip}`);
     }
   }
+  if (raw.observability != null) {
+    if (typeof raw.observability !== "boolean") {
+      invalid("scope.observability must be true or false");
+    }
+    if (raw.observability) scope.observability = true;
+  }
   return Object.keys(scope).length > 0 ? scope : null;
+}
+
+/** True when the key or the key that minted it may read observability data. */
+/**
+ * True when the key may read logs. Unlike the limits, this grants access, so
+ * a short-lived token needs it in its own scope and in its parent's.
+ */
+export function canObserve(scopes: OwnedScope[]): boolean {
+  return (
+    scopes.length > 0 &&
+    scopes.every(({ scope }) => scope.observability === true)
+  );
 }
 
 export function decodeScope(raw: string | null | undefined): TokenScope | null {

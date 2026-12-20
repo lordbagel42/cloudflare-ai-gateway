@@ -4,8 +4,15 @@ import {
   type MeterResult,
   type RunInfo,
   recordRequest,
+  type StoredAudio,
   StreamMeter,
 } from "./analytics";
+import {
+  type AudioBlob,
+  audioFromForm,
+  audioFromJson,
+  storeAudio,
+} from "./audio";
 import { clientLabel, randomId } from "./crypto";
 import type { Env, UpstreamConfig } from "./env";
 import { HttpError, jsonResponse } from "./http";
@@ -19,6 +26,7 @@ import {
   type ScopeEndpoint,
 } from "./scope";
 import type { AdmitCheck } from "./store";
+import { type Span, type Trace, traceOf } from "./trace";
 import { fetchUpstream, listAllModels, resolveUpstream } from "./upstreams";
 
 export interface ProxyContext {
@@ -89,6 +97,17 @@ async function enforceScopes(
   target: { endpoint: ScopeEndpoint; model: string | null; upstream: string },
 ): Promise<void> {
   if (!auth || auth.scopes.length === 0) return;
+  await traced(request, "scope.check", () =>
+    checkScopes(ctx, auth, request, target),
+  );
+}
+
+async function checkScopes(
+  ctx: ProxyContext,
+  auth: ProxyAuth,
+  request: Request,
+  target: { endpoint: ScopeEndpoint; model: string | null; upstream: string },
+): Promise<void> {
   assertScopes(auth.scopes, {
     ...target,
     ip: request.headers.get("cf-connecting-ip"),
@@ -193,6 +212,80 @@ function describeForm(form: FormData): string {
   return JSON.stringify({ fields, files });
 }
 
+/** Runs a step as a span of the request's trace, or plainly without one. */
+function traced<T>(
+  request: Request,
+  name: string,
+  fn: (span: Span | null) => Promise<T>,
+  attributes?: Span["attributes"],
+): Promise<T> {
+  const trace = traceOf(request);
+  return trace ? trace.span(name, fn, attributes) : fn(null);
+}
+
+/** Joins this request's trace and returns it, if the request is traced. */
+function joinTrace(
+  request: Request,
+  requestId: string,
+  endpoint?: string,
+): Trace | undefined {
+  const trace = traceOf(request);
+  if (trace) {
+    trace.requestId = requestId;
+    if (endpoint) trace.endpoint = endpoint;
+  }
+  return trace;
+}
+
+/** Resolves the upstream inside a "route" span. */
+function routeUpstream(
+  env: Env,
+  request: Request,
+  options: Parameters<typeof resolveUpstream>[1],
+) {
+  return traced(request, "route", async (span) => {
+    const resolved = await resolveUpstream(env, options);
+    if (span) {
+      span.attributes["gateway.upstream"] = resolved.upstream.name;
+      span.attributes["gateway.matched_by"] = resolved.matchedBy;
+      if (options.model)
+        span.attributes["gen_ai.request.model"] = options.model;
+    }
+    return resolved;
+  });
+}
+
+/**
+ * Sends the request upstream inside an "upstream.request" span that ends
+ * when response headers arrive, and opens "upstream.response" for the body.
+ */
+async function sendUpstream(
+  base: BaseFinalizeArgs,
+  path: string,
+  init: RequestInit & { headers: Headers },
+): Promise<Response> {
+  const trace = traceOf(base.request);
+  if (!trace) return fetchUpstream(base.env, base.upstream, path, init);
+  const span = trace.open("upstream.request", {
+    "gateway.upstream": base.upstream.name,
+    "url.path": path.split("?")[0] ?? path,
+    "http.method": init.method ?? "GET",
+  });
+  init.headers.set("traceparent", trace.traceparent(span.spanId));
+  try {
+    const response = await fetchUpstream(base.env, base.upstream, path, init);
+    span.attributes["http.status_code"] = response.status;
+    trace.close(span);
+    base.bodySpan = trace.open("upstream.response", {
+      "gateway.upstream": base.upstream.name,
+    });
+    return response;
+  } catch (error) {
+    trace.close(span, error);
+    throw error;
+  }
+}
+
 function gatewayHeaders(
   request: Request,
   upstream: UpstreamConfig,
@@ -284,6 +377,9 @@ interface FinalizeArgs {
   responseTruncated?: boolean;
   /** Duration when the end was measured more precisely than "now". */
   ms?: number;
+  /** Open span covering the upstream response body, closed on finalize. */
+  bodySpan?: Span;
+  audio?: StoredAudio[];
 }
 
 type BaseFinalizeArgs = Omit<
@@ -297,6 +393,45 @@ type BaseFinalizeArgs = Omit<
 >;
 
 function finalizeRequest(args: FinalizeArgs): void {
+  const ms =
+    args.ms ?? Math.max(0, Math.round(performance.now() - args.startedAt));
+  const trace = traceOf(args.request);
+  let spans: Span[] | undefined;
+  if (trace && !trace.recorded) {
+    trace.recorded = true;
+    trace.requestId = args.requestId;
+    if (args.bodySpan) {
+      args.bodySpan.attributes["http.response.body.size"] = args.responseBytes;
+      trace.close(
+        args.bodySpan,
+        args.errorType && args.status < 400 ? args.errorType : undefined,
+        trace.at(args.startedAt + ms),
+      );
+    }
+    if (args.meter.ttftMs !== null && args.meter.ttftMs !== undefined) {
+      trace.event(
+        "first_token",
+        undefined,
+        trace.at(args.startedAt + args.meter.ttftMs),
+      );
+    }
+    spans = trace.finish(trace.at(args.startedAt + ms), {
+      name: `${args.request.method} ${args.gatewayPath}`,
+      status: args.status,
+      attributes: {
+        "gateway.request_id": args.requestId,
+        "gateway.upstream": args.upstream.name,
+        "gateway.endpoint": args.endpointKind,
+        "gateway.key": args.auth?.tokenName ?? null,
+        "gen_ai.request.model": args.model,
+        "gen_ai.usage.input_tokens": args.meter.usage?.inputTokens ?? 0,
+        "gen_ai.usage.output_tokens": args.meter.usage?.outputTokens ?? 0,
+        "gen_ai.response.finish_reason": args.meter.stopReason ?? null,
+        "gateway.error": args.errorType,
+        "gateway.stream": args.stream,
+      },
+    });
+  }
   const record = buildRecord(
     {
       requestId: args.requestId,
@@ -316,12 +451,14 @@ function finalizeRequest(args: FinalizeArgs): void {
       stream: args.stream,
       status: args.status,
       errorType: args.errorType,
-      ms:
-        args.ms ?? Math.max(0, Math.round(performance.now() - args.startedAt)),
+      ms,
       requestBytes: args.requestBytes,
       responseBytes: args.responseBytes,
       authKind: args.authKind,
       run: args.run ?? null,
+      traceId: trace?.traceId ?? null,
+      spans,
+      audio: args.audio,
       capture: {
         requestHeaders: args.capture?.requestHeaders ?? null,
         requestBody: args.capture?.requestBody ?? null,
@@ -371,6 +508,9 @@ function upstreamFailure(base: BaseFinalizeArgs, error: unknown): Response {
     {
       "x-gateway-request-id": base.requestId,
       "x-gateway-upstream": base.upstream.name,
+      ...(traceOf(base.request)
+        ? { "x-gateway-trace-id": traceOf(base.request)?.traceId ?? "" }
+        : {}),
     },
   );
 }
@@ -385,6 +525,11 @@ async function relayResponse(
     base.requestId,
     base.upstream.name,
   );
+  const trace = traceOf(base.request);
+  if (trace) {
+    headers.set("x-gateway-trace-id", trace.traceId);
+    headers.set("traceparent", trace.traceparent());
+  }
   const contentType = response.headers.get("content-type") ?? "";
   const isEventStream = contentType.toLowerCase().includes("text/event-stream");
 
@@ -410,6 +555,18 @@ async function relayResponse(
     return upstreamFailure(base, error);
   }
   const responseBytes = body.byteLength;
+  if (
+    options.record &&
+    response.ok &&
+    contentType.toLowerCase().startsWith("audio/")
+  ) {
+    base.audio = [
+      ...(base.audio ?? []),
+      ...storeAudio(base.env, base.waitUntil, base.requestId, "response", [
+        { bytes: new Uint8Array(body), contentType },
+      ]),
+    ];
+  }
   let meter: MeterResult = EMPTY_METER;
   let errorType = response.status >= 400 ? `http_${response.status}` : null;
   if (
@@ -530,6 +687,7 @@ export async function proxyJsonInference(
 ): Promise<Response> {
   const requestId = randomId("req");
   const startedAt = performance.now();
+  joinTrace(request, requestId, kind);
   const lengthHeader = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(lengthHeader) && lengthHeader > MAX_JSON_BYTES) {
     throw new HttpError(413, "Request body is too large", {
@@ -554,7 +712,7 @@ export async function proxyJsonInference(
   }
   const model = typeof body.model === "string" ? body.model : null;
   const stream = body.stream === true;
-  const resolved = await resolveUpstream(ctx.env, {
+  const resolved = await routeUpstream(ctx.env, request, {
     model,
     upstreamName: options.upstreamName,
     audio: kind === "audio_speech",
@@ -599,10 +757,17 @@ export async function proxyJsonInference(
     facts: requestFacts(body),
     run,
     capture: captureRequest(request, forwarded),
+    audio: storeAudio(
+      ctx.env,
+      ctx.waitUntil,
+      requestId,
+      "request",
+      audioFromJson(forwarded, body),
+    ),
   };
   let response: Response;
   try {
-    response = await fetchUpstream(ctx.env, upstream, gatewayPath, {
+    response = await sendUpstream(base, gatewayPath, {
       method: "POST",
       headers,
       body: forwarded,
@@ -624,6 +789,7 @@ export async function proxyMultipartAudio(
 ): Promise<Response> {
   const requestId = randomId("req");
   const startedAt = performance.now();
+  joinTrace(request, requestId, kind);
   const contentType = request.headers.get("content-type") ?? "";
   const lengthHeader = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(lengthHeader) && lengthHeader > MAX_AUDIO_BYTES) {
@@ -639,6 +805,9 @@ export async function proxyMultipartAudio(
   }
   let model: string | null = null;
   let requestBody = bodyText(raw, contentType);
+  let uploaded: AudioBlob[] = contentType.toLowerCase().startsWith("audio/")
+    ? [{ bytes: new Uint8Array(raw), contentType }]
+    : [];
   if (contentType.toLowerCase().includes("multipart/form-data")) {
     try {
       const form = await new Response(raw, {
@@ -647,6 +816,7 @@ export async function proxyMultipartAudio(
       const value = form.get("model");
       if (typeof value === "string" && value) model = value;
       requestBody = describeForm(form);
+      uploaded = await audioFromForm(form);
     } catch {
       throw new HttpError(400, "Invalid multipart form body");
     }
@@ -661,7 +831,7 @@ export async function proxyMultipartAudio(
       // Let the upstream report malformed JSON.
     }
   }
-  const resolved = await resolveUpstream(ctx.env, {
+  const resolved = await routeUpstream(ctx.env, request, {
     model,
     upstreamName: options.upstreamName,
     audio: true,
@@ -688,10 +858,11 @@ export async function proxyMultipartAudio(
     startedAt,
     authKind: "api_key",
     capture: captureRequest(request, requestBody),
+    audio: storeAudio(ctx.env, ctx.waitUntil, requestId, "request", uploaded),
   };
   let response: Response;
   try {
-    response = await fetchUpstream(ctx.env, upstream, gatewayPath, {
+    response = await sendUpstream(base, gatewayPath, {
       method: "POST",
       headers,
       body: raw,
@@ -716,6 +887,7 @@ export async function proxyNative(
 ): Promise<Response> {
   const requestId = randomId("req");
   const startedAt = performance.now();
+  joinTrace(request, requestId, "native");
   const url = new URL(request.url);
   let upstreamName =
     options.upstreamName ?? request.headers.get("x-gateway-upstream");
@@ -745,7 +917,10 @@ export async function proxyNative(
       // Not JSON: route to the default upstream.
     }
   }
-  const { upstream } = await resolveUpstream(ctx.env, { model, upstreamName });
+  const { upstream } = await routeUpstream(ctx.env, request, {
+    model,
+    upstreamName,
+  });
   await enforceScopes(ctx, auth, request, {
     endpoint: "native",
     model,
@@ -774,7 +949,7 @@ export async function proxyNative(
   };
   let response: Response;
   try {
-    response = await fetchUpstream(ctx.env, upstream, forwardedPath, {
+    response = await sendUpstream(base, forwardedPath, {
       method,
       headers,
       body,
@@ -796,6 +971,7 @@ export async function proxyModels(
 ): Promise<Response> {
   const requestId = randomId("req");
   const startedAt = performance.now();
+  joinTrace(request, requestId, "models");
   const models = await listAllModels(ctx.env);
   if (auth.scopes.length > 0) {
     models.data = models.data.filter((entry) =>
@@ -832,4 +1008,44 @@ export async function proxyModels(
       "access-control-allow-origin": "*",
     },
   });
+}
+
+/**
+ * Records a proxied request the gateway refused before it reached a host
+ * (bad key, scope, budget, malformed body), so denials show up in logs and
+ * traces too. Returns the trace ID for the error response.
+ */
+export function recordRejected(
+  env: Env,
+  waitUntil: (promise: Promise<unknown>) => void,
+  request: Request,
+  error: HttpError,
+): string | null {
+  const trace = traceOf(request);
+  if (!trace || trace.recorded) return trace?.traceId ?? null;
+  const requestId = trace.requestId ?? randomId("req");
+  trace.event("rejected", { code: error.code, message: error.message });
+  finalizeRequest({
+    env,
+    waitUntil,
+    auth: trace.auth,
+    request,
+    requestId,
+    upstream: { name: "-", url: "" },
+    gatewayPath: new URL(request.url).pathname,
+    endpointKind: trace.endpoint ?? "rejected",
+    model: null,
+    stream: false,
+    status: error.status,
+    errorType: error.code,
+    requestBytes: Number(request.headers.get("content-length") ?? 0) || 0,
+    responseBytes: 0,
+    startedAt: trace.perfStartedAt,
+    meter: EMPTY_METER,
+    authKind: trace.auth ? "api_key" : "none",
+    responseBody: JSON.stringify({
+      error: { message: error.message, code: error.code },
+    }),
+  });
+  return trace.traceId;
 }

@@ -339,9 +339,13 @@ export async function getApiKeyAuth(
   const scopes: OwnedScope[] = [];
   const own = decodeScope(row.scope);
   if (own) scopes.push({ keyId: row.id, scope: own });
-  const inherited = row.parent_id ? decodeScope(row.parent_scope) : null;
-  if (inherited && row.parent_id) {
-    scopes.push({ keyId: row.parent_id, scope: inherited });
+  // The parent stays in the chain even when unrestricted, so grants such as
+  // observability need the parent's say-so too.
+  if (row.parent_id) {
+    scopes.push({
+      keyId: row.parent_id,
+      scope: decodeScope(row.parent_scope) ?? {},
+    });
   }
   return { token: row, userId: row.user_id, scopes };
 }

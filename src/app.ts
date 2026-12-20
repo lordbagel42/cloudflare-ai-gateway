@@ -3,6 +3,7 @@ import type {
   RegistrationResponseJSON,
 } from "@simplewebauthn/server";
 import { Elysia } from "elysia";
+import { clearAudio, readAudio } from "./audio";
 import {
   assertSameOrigin,
   checkLoginRateLimit,
@@ -10,6 +11,7 @@ import {
   clearSessionCookieHeader,
   createApiToken,
   createUserSession,
+  extractApiKey,
   getApiKeyAuth,
   getSessionAuth,
   hashPassword,
@@ -24,7 +26,7 @@ import {
   validatePassword,
   verifyPassword,
 } from "./auth";
-import { getRequestContext } from "./context";
+import { getRequestContext, waitUntilForRequest } from "./context";
 import { randomId } from "./crypto";
 import {
   countUsers,
@@ -60,8 +62,16 @@ import {
   proxyModels,
   proxyMultipartAudio,
   proxyNative,
+  recordRejected,
 } from "./proxy";
-import { modelVisible, parseScope, periodStart } from "./scope";
+import {
+  canObserve,
+  ipAllowed,
+  modelVisible,
+  parseScope,
+  periodStart,
+} from "./scope";
+import { spansFromOtlp, traceOf } from "./trace";
 import {
   checkUpstreamHealth,
   getLiveMetrics,
@@ -149,23 +159,75 @@ async function requireSession(
   return session;
 }
 
+/**
+ * Read access to analytics: a dashboard session, or an API key granted
+ * scope.observability (the gw CLI, the MCP server, and agents).
+ */
+/** Decodes an ID from the path; malformed escapes are a 400, not a 500. */
+function pathId(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "Invalid ID in path", { code: "invalid_id" });
+  }
+}
+
+function assertIpAllowed(scopes: ProxyAuth["scopes"], request: Request) {
+  const ip = request.headers.get("cf-connecting-ip");
+  for (const { scope } of scopes) {
+    if (scope.ips && !ipAllowed(scope.ips, ip)) {
+      throw new HttpError(
+        403,
+        "This API key is not allowed from this IP address",
+        { code: "ip_not_allowed" },
+      );
+    }
+  }
+}
+
+async function requireObserver(env: Env, request: Request): Promise<void> {
+  if (extractApiKey(request.headers)) {
+    const auth = await getApiKeyAuth(env, request);
+    if (!auth) {
+      throw new HttpError(401, "Invalid or missing API key", {
+        code: "invalid_api_key",
+      });
+    }
+    if (!canObserve(auth.scopes)) {
+      throw new HttpError(
+        403,
+        "This API key cannot read logs; grant it observability access",
+        { code: "observability_not_allowed" },
+      );
+    }
+    assertIpAllowed(auth.scopes, request);
+    return;
+  }
+  await requireSession(env, request);
+}
+
 async function requireProxyAuth(
   env: Env,
   request: Request,
 ): Promise<ProxyAuth> {
-  const auth = await getApiKeyAuth(env, request);
+  const trace = traceOf(request);
+  const auth = trace
+    ? await trace.span("auth", () => getApiKeyAuth(env, request))
+    : await getApiKeyAuth(env, request);
   if (!auth) {
     throw new HttpError(401, "Invalid or missing API key", {
       code: "invalid_api_key",
     });
   }
-  return {
+  const proxyAuth: ProxyAuth = {
     tokenId: auth.token.id,
     tokenName: auth.token.name,
     userId: auth.userId,
     parentId: auth.token.parent_id,
     scopes: auth.scopes,
   };
+  if (trace) trace.auth = proxyAuth;
+  return proxyAuth;
 }
 
 function requestedUpstreamName(request: Request): string | null {
@@ -224,7 +286,26 @@ function add(
     try {
       return await handler(context);
     } catch (error) {
-      return errorResponse(error);
+      const response = errorResponse(error);
+      // Refusals of a known key are logged and traced like served requests.
+      // Anonymous 401s and rate-limit 429s are not, so they cannot be used to
+      // fill storage.
+      const trace = traceOf(context.request);
+      if (
+        error instanceof HttpError &&
+        trace?.auth &&
+        error.code !== "rate_limited"
+      ) {
+        const { env, ctx } = getRequestContext(context.request);
+        const traceId = recordRejected(
+          env,
+          (promise) => ctx.waitUntil(promise),
+          context.request,
+          error,
+        );
+        if (traceId) response.headers.set("x-gateway-trace-id", traceId);
+      }
+      return response;
     }
   };
   (
@@ -658,7 +739,7 @@ add("post", "/api/tokens/short-lived", async ({ request }) => {
 // Analytics and upstreams
 add("get", "/api/stats", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   const limitRaw = Number(params.get("limit"));
   const stub = env.STATS.get(env.STATS.idFromName("global"));
@@ -673,7 +754,7 @@ add("get", "/api/stats", async ({ request }) => {
 });
 add("get", "/api/logs", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   const text = (name: string) => params.get(name) || undefined;
   const stub = env.STATS.get(env.STATS.idFromName("global"));
@@ -694,19 +775,32 @@ add("get", "/api/logs", async ({ request }) => {
 });
 add("get", "/api/logs/*", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
-  const id = decodeURIComponent(
-    new URL(request.url).pathname.slice("/api/logs/".length),
-  );
+  await requireObserver(env, request);
+  const rest = new URL(request.url).pathname.slice("/api/logs/".length);
+  // /api/logs/{id}/audio/{part} streams audio stored in R2.
+  const [rawId = "", audioSegment, part] = rest.split("/");
+  const id = pathId(rawId);
   const result = await env.STATS.get(env.STATS.idFromName("global")).payload(
     id,
   );
   if (!result) throw new HttpError(404, "Request not found");
+  if (audioSegment === "audio") {
+    const stored = result.request.audio.find(
+      (item) => item.part === (part || "request"),
+    );
+    const response = stored ? await readAudio(env, stored.key) : null;
+    if (!response) {
+      throw new HttpError(404, "No stored audio for this request part", {
+        code: "audio_not_found",
+      });
+    }
+    return response;
+  }
   return jsonResponse(result);
 });
 add("get", "/api/runs", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   return jsonResponse(
     await env.STATS.get(env.STATS.idFromName("global")).runs({
@@ -719,12 +813,33 @@ add("get", "/api/runs", async ({ request }) => {
 });
 add("get", "/api/runs/*", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
-  const id = decodeURIComponent(
-    new URL(request.url).pathname.slice("/api/runs/".length),
-  );
+  await requireObserver(env, request);
+  const id = pathId(new URL(request.url).pathname.slice("/api/runs/".length));
   const result = await env.STATS.get(env.STATS.idFromName("global")).run(id);
   if (!result) throw new HttpError(404, "Run not found");
+  return jsonResponse(result);
+});
+add("get", "/api/traces", async ({ request }) => {
+  const env = appEnv(request);
+  await requireObserver(env, request);
+  const params = new URL(request.url).searchParams;
+  return jsonResponse(
+    await env.STATS.get(env.STATS.idFromName("global")).traces({
+      range: params.get("range") || undefined,
+      q: params.get("q") || undefined,
+      service: params.get("service") || undefined,
+      errors: params.get("errors") === "true",
+      minMs: Number(params.get("minMs")) || undefined,
+      limit: Number(params.get("limit")) || undefined,
+    }),
+  );
+});
+add("get", "/api/traces/*", async ({ request }) => {
+  const env = appEnv(request);
+  await requireObserver(env, request);
+  const id = pathId(new URL(request.url).pathname.slice("/api/traces/".length));
+  const result = await env.STATS.get(env.STATS.idFromName("global")).trace(id);
+  if (!result) throw new HttpError(404, "Trace not found");
   return jsonResponse(result);
 });
 add("delete", "/api/stats", async ({ request }) => {
@@ -732,7 +847,9 @@ add("delete", "/api/stats", async ({ request }) => {
   await requireSession(env, request);
   assertSameOrigin(request);
   const stub = env.STATS.get(env.STATS.idFromName("global"));
-  return jsonResponse({ removed: await stub.reset() });
+  const removed = await stub.reset();
+  waitUntilForRequest(request, clearAudio(env));
+  return jsonResponse({ removed });
 });
 add("get", "/api/prices", async ({ request }) => {
   const env = appEnv(request);
@@ -778,13 +895,65 @@ add("put", "/api/prices", async ({ request }) => {
 });
 add("get", "/api/upstreams", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireObserver(env, request);
   return jsonResponse(await getUpstreamsStatus(env));
 });
 add("get", "/api/live", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireObserver(env, request);
   return jsonResponse(await getLiveMetrics(env));
+});
+
+// OpenTelemetry: clients send their own spans (OTLP/HTTP, JSON encoding).
+// A client that also sends traceparent on its model calls gets one trace
+// holding its spans and the gateway's.
+add("post", "/v1/traces", async ({ request }) => {
+  const env = appEnv(request);
+  const auth = await requireProxyAuth(env, request);
+  assertIpAllowed(auth.scopes, request);
+  const type = request.headers.get("content-type") ?? "";
+  if (!type.includes("json")) {
+    throw new HttpError(
+      415,
+      "Send OTLP traces with the JSON encoding (OTEL_EXPORTER_OTLP_PROTOCOL=http/json)",
+      { code: "unsupported_media_type" },
+    );
+  }
+  // Counted while reading, since a chunked body has no content-length.
+  const limit = 8 * 1024 * 1024;
+  const tooLarge = () =>
+    new HttpError(413, "Trace batch is too large", {
+      code: "payload_too_large",
+    });
+  if (Number(request.headers.get("content-length") ?? 0) > limit) {
+    throw tooLarge();
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (request.body) {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(await new Blob(chunks).text());
+  } catch {
+    throw new HttpError(400, "Body must be OTLP JSON");
+  }
+  const spans = spansFromOtlp(body);
+  if (spans.length > 0) {
+    await env.STATS.get(env.STATS.idFromName("global")).ingestSpans(spans);
+  }
+  return jsonResponse({ partialSuccess: {} });
 });
 
 // Models
