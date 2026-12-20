@@ -242,6 +242,47 @@ export const openApiSpec = {
             type: "array",
             items: { type: "object", additionalProperties: true },
           },
+          clients: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          paths: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          stopReasons: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          errorTypes: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          authKinds: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          scatter: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+          },
+          stacks: {
+            type: "object",
+            description:
+              "Per-bucket requests, tokens, and busy time for the top six models, upstreams, keys, and endpoints, plus other.",
+            additionalProperties: true,
+          },
+          histograms: {
+            type: "object",
+            description:
+              "Latency, TTFT, tokens/sec, input, and output token distributions as {lo, hi, count} bins.",
+            additionalProperties: true,
+          },
+          heatmap: {
+            type: "array",
+            description: "Requests by local weekday (0 = Sunday) and hour.",
+            items: { type: "array", items: { type: "integer" } },
+          },
         },
       },
       UpstreamStatus: {
@@ -1157,9 +1198,16 @@ export const openApiSpec = {
             in: "query",
             schema: {
               type: "string",
-              enum: ["24h", "7d", "30d", "all"],
+              enum: ["1h", "24h", "7d", "30d", "all"],
               default: "24h",
             },
+          },
+          {
+            name: "tz",
+            in: "query",
+            description:
+              "Browser timezone offset in minutes (Date#getTimezoneOffset) for the heatmap.",
+            schema: { type: "integer", default: 0 },
           },
           { name: "keyId", in: "query", schema: { type: "string" } },
           { name: "model", in: "query", schema: { type: "string" } },
@@ -1184,6 +1232,85 @@ export const openApiSpec = {
           "200": jsonResponse("Rows removed", {
             type: "object",
             properties: { removed: { type: "integer" } },
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/logs": {
+      get: {
+        tags: ["Analytics"],
+        summary: "Filtered request log with a volume series",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "range",
+            in: "query",
+            schema: {
+              type: "string",
+              enum: ["1h", "24h", "7d", "30d", "all"],
+              default: "24h",
+            },
+          },
+          {
+            name: "q",
+            in: "query",
+            description:
+              "Matches request ID, model, path, upstream, token name, client, or error type.",
+            schema: { type: "string" },
+          },
+          {
+            name: "status",
+            in: "query",
+            description: "2xx, 4xx, 5xx, error, or an exact status code.",
+            schema: { type: "string" },
+          },
+          {
+            name: "model",
+            in: "query",
+            description: "Exact model.",
+            schema: { type: "string" },
+          },
+          {
+            name: "upstream",
+            in: "query",
+            description: "Exact upstream name.",
+            schema: { type: "string" },
+          },
+          {
+            name: "key",
+            in: "query",
+            description: "Exact token name.",
+            schema: { type: "string" },
+          },
+          {
+            name: "endpoint",
+            in: "query",
+            description: "Exact endpoint kind.",
+            schema: { type: "string" },
+          },
+          {
+            name: "stream",
+            in: "query",
+            description: "true or false.",
+            schema: { type: "string" },
+          },
+          { name: "minMs", in: "query", schema: { type: "integer" } },
+          {
+            name: "limit",
+            in: "query",
+            schema: {
+              type: "integer",
+              minimum: 1,
+              maximum: 1000,
+              default: 200,
+            },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Matching requests", {
+            type: "object",
+            additionalProperties: true,
           }),
           "401": errorResponse,
         },

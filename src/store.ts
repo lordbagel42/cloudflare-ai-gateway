@@ -3,8 +3,11 @@ import type { RequestRecord } from "./analytics";
 import { SCHEMA as AUTH_SCHEMA, type SqlResult, type SqlValue } from "./db";
 import type { Env } from "./env";
 import {
+  collectLogs,
   collectStats,
   insertRecord,
+  type LogsOptions,
+  type LogsResponse,
   SCHEMA,
   type SqlExec,
   type StatsOptions,
@@ -72,12 +75,17 @@ export class StatsStore extends DurableObject<Env> {
       keyId: options.keyId ?? null,
       model: options.model ?? null,
       limit: options.limit ?? 50,
+      tzOffset: options.tzOffset ?? 0,
     });
     const hit = this.cache.get(key);
     if (hit && now - hit.at < CACHE_TTL_MS) return hit.value;
     const value = collectStats(this.exec, options, now);
     this.cache.set(key, { at: now, value });
     return value;
+  }
+
+  logs(options: LogsOptions = {}): LogsResponse {
+    return collectLogs(this.exec, options);
   }
 }
 

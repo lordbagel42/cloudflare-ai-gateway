@@ -22,6 +22,7 @@ export interface RangeConfig {
 }
 
 const RANGES: Record<string, { windowMs: number; bucketMs: number }> = {
+  "1h": { windowMs: 3_600_000, bucketMs: 60_000 },
   "24h": { windowMs: 86_400_000, bucketMs: 3_600_000 },
   "7d": { windowMs: 7 * 86_400_000, bucketMs: 6 * 3_600_000 },
   "30d": { windowMs: 30 * 86_400_000, bucketMs: 86_400_000 },
@@ -46,29 +47,60 @@ export interface StatsSummary {
   requests: number;
   errors: number;
   errorRate: number;
+  successRate: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cachedTokens: number;
+  /** Share of input tokens served from the prompt cache (0–1). */
+  cacheRate: number;
+  avgInputTokens: number;
+  avgOutputTokens: number;
   avgMs: number;
   p50Ms: number;
   p95Ms: number;
+  p99Ms: number;
   avgTtftMs: number;
   p50TtftMs: number;
   p95TtftMs: number;
+  p99TtftMs: number;
   avgTokensPerSec: number;
+  p50TokensPerSec: number;
   requestBytes: number;
   responseBytes: number;
   audioSeconds: number;
+  /** Share of requests that streamed their response (0–1). */
+  streamRate: number;
+  /** Summed request duration: how long the model hosts spent serving. */
+  busyMs: number;
+  peakConcurrency: number;
+  uniqueModels: number;
+  uniqueKeys: number;
 }
 
 export interface StatsPoint {
   t: number;
   requests: number;
   errors: number;
+  s2xx: number;
+  s4xx: number;
+  s5xx: number;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens: number;
   avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
   avgTtftMs: number | null;
+  p50TtftMs: number | null;
+  p95TtftMs: number | null;
+  p50TokensPerSec: number | null;
+  requestBytes: number;
+  responseBytes: number;
+  audioSeconds: number;
+  streamed: number;
+  busyMs: number;
+  peakConcurrency: number;
 }
 
 export interface StatsGroup {
@@ -77,8 +109,39 @@ export interface StatsGroup {
   errors: number;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens: number;
   avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
   avgTtftMs: number | null;
+  p50TtftMs: number | null;
+  avgTokensPerSec: number | null;
+  busyMs: number;
+  lastTs: number;
+}
+
+/** Per-bucket values for the top keys of one dimension, plus "other". */
+export interface StatsStack {
+  keys: string[];
+  requests: number[][];
+  tokens: number[][];
+  busyMs: number[][];
+}
+
+export interface HistogramBin {
+  lo: number;
+  hi: number | null;
+  count: number;
+}
+
+export interface ScatterPoint {
+  inputTokens: number;
+  outputTokens: number;
+  ms: number;
+  ttftMs: number | null;
+  tokensPerSec: number | null;
+  model: string | null;
+  status: number;
 }
 
 export interface StatsRecent {
@@ -101,6 +164,7 @@ export interface StatsRecent {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cachedTokens: number;
   tokensPerSec: number | null;
   requestBytes: number;
   responseBytes: number;
@@ -120,7 +184,28 @@ export interface StatsResponse {
   keys: StatsGroup[];
   upstreams: StatsGroup[];
   endpoints: StatsGroup[];
+  clients: StatsGroup[];
+  paths: StatsGroup[];
+  stopReasons: StatsGroup[];
+  errorTypes: StatsGroup[];
+  authKinds: StatsGroup[];
   statuses: Array<{ status: number; count: number }>;
+  stacks: {
+    model: StatsStack;
+    upstream: StatsStack;
+    key: StatsStack;
+    endpoint: StatsStack;
+  };
+  histograms: {
+    latency: HistogramBin[];
+    ttft: HistogramBin[];
+    tokensPerSec: HistogramBin[];
+    inputTokens: HistogramBin[];
+    outputTokens: HistogramBin[];
+  };
+  /** Requests by local weekday (0 = Sunday) and hour, using tzOffset. */
+  heatmap: number[][];
+  scatter: ScatterPoint[];
   recent: StatsRecent[];
 }
 
@@ -129,6 +214,43 @@ export interface StatsOptions {
   keyId?: string;
   model?: string;
   limit?: number;
+  /** Minutes behind UTC, as returned by Date.prototype.getTimezoneOffset. */
+  tzOffset?: number;
+}
+
+export interface LogsOptions {
+  range?: string;
+  q?: string;
+  status?: string;
+  model?: string;
+  upstream?: string;
+  key?: string;
+  endpoint?: string;
+  stream?: string;
+  minMs?: number;
+  limit?: number;
+}
+
+export interface LogsResponse {
+  range: string;
+  since: number;
+  until: number;
+  bucketMs: number;
+  total: number;
+  series: Array<{
+    t: number;
+    requests: number;
+    errors: number;
+    inputTokens: number;
+    outputTokens: number;
+  }>;
+  facets: {
+    models: string[];
+    upstreams: string[];
+    keys: string[];
+    endpoints: string[];
+  };
+  rows: StatsRecent[];
 }
 
 export const SCHEMA = `CREATE TABLE IF NOT EXISTS requests (
@@ -239,6 +361,7 @@ function rowToRecent(row: Record<string, unknown>): StatsRecent {
     inputTokens: num(row.input_tokens),
     outputTokens: num(row.output_tokens),
     totalTokens: num(row.total_tokens),
+    cachedTokens: num(row.cached_tokens),
     tokensPerSec: optNum(row.tokens_per_sec),
     requestBytes: num(row.request_bytes),
     responseBytes: num(row.response_bytes),
@@ -252,54 +375,222 @@ function average(values: number[]): number {
   return values.reduce((sum, value) => sum + value, 0) / values.length;
 }
 
+interface Acc {
+  requests: number;
+  errors: number;
+  s2xx: number;
+  s4xx: number;
+  s5xx: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  requestBytes: number;
+  responseBytes: number;
+  audioSeconds: number;
+  streamed: number;
+  busyMs: number;
+  lastTs: number;
+  ms: number[];
+  ttft: number[];
+  tps: number[];
+}
+
+function newAcc(): Acc {
+  return {
+    requests: 0,
+    errors: 0,
+    s2xx: 0,
+    s4xx: 0,
+    s5xx: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    requestBytes: 0,
+    responseBytes: 0,
+    audioSeconds: 0,
+    streamed: 0,
+    busyMs: 0,
+    lastTs: 0,
+    ms: [],
+    ttft: [],
+    tps: [],
+  };
+}
+
+/** Adds a row; busyMs is passed separately because buckets split it. */
+function addRow(acc: Acc, row: StatsRecent, busyMs = row.ms): void {
+  acc.requests += 1;
+  if (row.status >= 500 || row.status === 0) acc.s5xx += 1;
+  else if (row.status >= 400) acc.s4xx += 1;
+  else acc.s2xx += 1;
+  if (row.status >= 400 || row.status === 0) acc.errors += 1;
+  acc.inputTokens += row.inputTokens;
+  acc.outputTokens += row.outputTokens;
+  acc.cachedTokens += row.cachedTokens;
+  acc.requestBytes += row.requestBytes;
+  acc.responseBytes += row.responseBytes;
+  acc.audioSeconds += row.audioSeconds ?? 0;
+  if (row.stream) acc.streamed += 1;
+  acc.busyMs += busyMs;
+  acc.lastTs = Math.max(acc.lastTs, row.ts);
+  acc.ms.push(row.ms);
+  if (row.ttftMs !== null) acc.ttft.push(row.ttftMs);
+  if (row.tokensPerSec !== null && row.tokensPerSec > 0) {
+    acc.tps.push(row.tokensPerSec);
+  }
+}
+
+function finishGroup(key: string, acc: Acc): StatsGroup {
+  return {
+    key,
+    requests: acc.requests,
+    errors: acc.errors,
+    inputTokens: acc.inputTokens,
+    outputTokens: acc.outputTokens,
+    cachedTokens: acc.cachedTokens,
+    avgMs: round(average(acc.ms), 2),
+    p50Ms: round(percentile(acc.ms, 50), 2),
+    p95Ms: round(percentile(acc.ms, 95), 2),
+    avgTtftMs: acc.ttft.length > 0 ? round(average(acc.ttft), 2) : null,
+    p50TtftMs: acc.ttft.length > 0 ? round(percentile(acc.ttft, 50), 2) : null,
+    avgTokensPerSec: acc.tps.length > 0 ? round(average(acc.tps), 2) : null,
+    busyMs: Math.round(acc.busyMs),
+    lastTs: acc.lastTs,
+  };
+}
+
 function groupRows(
   rows: StatsRecent[],
   keyOf: (row: StatsRecent) => string | null,
 ): StatsGroup[] {
-  const groups = new Map<
-    string,
-    {
-      requests: number;
-      errors: number;
-      inputTokens: number;
-      outputTokens: number;
-      ms: number[];
-      ttft: number[];
-    }
-  >();
+  const groups = new Map<string, Acc>();
   for (const row of rows) {
     const key = keyOf(row);
     if (!key) continue;
-    let group = groups.get(key);
-    if (!group) {
-      group = {
-        requests: 0,
-        errors: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        ms: [],
-        ttft: [],
-      };
-      groups.set(key, group);
+    let acc = groups.get(key);
+    if (!acc) {
+      acc = newAcc();
+      groups.set(key, acc);
     }
-    group.requests += 1;
-    if (row.status >= 400) group.errors += 1;
-    group.inputTokens += row.inputTokens;
-    group.outputTokens += row.outputTokens;
-    group.ms.push(row.ms);
-    if (row.ttftMs !== null) group.ttft.push(row.ttftMs);
+    addRow(acc, row);
   }
   return [...groups.entries()]
-    .map(([key, group]) => ({
-      key,
-      requests: group.requests,
-      errors: group.errors,
-      inputTokens: group.inputTokens,
-      outputTokens: group.outputTokens,
-      avgMs: round(average(group.ms), 2),
-      avgTtftMs: group.ttft.length > 0 ? round(average(group.ttft), 2) : null,
-    }))
+    .map(([key, acc]) => finishGroup(key, acc))
     .sort((a, b) => b.requests - a.requests || a.key.localeCompare(b.key));
+}
+
+const STACK_TOP = 6;
+
+type BusySplitter = (
+  row: { ts: number; ms: number },
+  add: (index: number, ms: number) => void,
+) => void;
+
+function buildStack(
+  rows: StatsRecent[],
+  keyOf: (row: StatsRecent) => string,
+  bucketIndex: (ts: number) => number,
+  bucketCount: number,
+  splitBusy: BusySplitter,
+): StatsStack {
+  const totals = new Map<string, number>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    totals.set(key, (totals.get(key) ?? 0) + 1);
+  }
+  const ranked = [...totals.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([key]) => key);
+  const top = ranked.slice(0, STACK_TOP);
+  const keys = ranked.length > STACK_TOP ? [...top, "other"] : top;
+  const indexOf = new Map(top.map((key, index) => [key, index]));
+  const zeros = () => keys.map(() => new Array<number>(bucketCount).fill(0));
+  const stack: StatsStack = {
+    keys,
+    requests: zeros(),
+    tokens: zeros(),
+    busyMs: zeros(),
+  };
+  for (const row of rows) {
+    const bucket = bucketIndex(row.ts);
+    if (bucket < 0 || bucket >= bucketCount) continue;
+    const series = indexOf.get(keyOf(row)) ?? keys.length - 1;
+    const requests = stack.requests[series];
+    const tokens = stack.tokens[series];
+    const busy = stack.busyMs[series];
+    if (!requests || !tokens || !busy) continue;
+    requests[bucket] = (requests[bucket] ?? 0) + 1;
+    tokens[bucket] = (tokens[bucket] ?? 0) + row.inputTokens + row.outputTokens;
+    splitBusy(row, (index, ms) => {
+      busy[index] = (busy[index] ?? 0) + ms;
+    });
+  }
+  return stack;
+}
+
+const EDGES = {
+  latency: [0, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000],
+  ttft: [0, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000],
+  tokensPerSec: [0, 10, 25, 50, 75, 100, 150, 200, 300],
+  inputTokens: [1, 100, 500, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000],
+  outputTokens: [1, 10, 50, 100, 250, 500, 1_000, 2_500, 5_000],
+};
+
+export function histogram(values: number[], edges: number[]): HistogramBin[] {
+  const bins: HistogramBin[] = edges.map((lo, index) => ({
+    lo,
+    hi: edges[index + 1] ?? null,
+    count: 0,
+  }));
+  for (const value of values) {
+    for (let index = bins.length - 1; index >= 0; index--) {
+      const bin = bins[index];
+      if (bin && value >= bin.lo) {
+        bin.count += 1;
+        break;
+      }
+    }
+  }
+  return bins;
+}
+
+/**
+ * Highest number of requests in flight during each bucket. Rows are recorded
+ * when they finish, so a request occupies [ts - ms, ts].
+ */
+export function peakConcurrency(
+  rows: Array<{ ts: number; ms: number }>,
+  bucketStart: number,
+  bucketMs: number,
+  bucketCount: number,
+): number[] {
+  const events: Array<[number, number]> = [];
+  for (const row of rows) {
+    events.push([row.ts - Math.max(0, row.ms), 1], [row.ts, -1]);
+  }
+  // Ends sort before starts at the same instant: back-to-back is not overlap.
+  events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const peaks = new Array<number>(bucketCount).fill(0);
+  let current = 0;
+  let cursor = 0;
+  for (let bucket = 0; bucket < bucketCount; bucket++) {
+    const end = bucketStart + (bucket + 1) * bucketMs;
+    let peak = current;
+    while (cursor < events.length) {
+      const event = events[cursor];
+      if (!event || event[0] >= end) break;
+      current += event[1];
+      if (current > peak) peak = current;
+      cursor += 1;
+    }
+    peaks[bucket] = peak;
+  }
+  return peaks;
+}
+
+function errorLabel(row: StatsRecent): string | null {
+  if (row.status < 400 && row.status !== 0) return null;
+  return row.errorType ?? (row.status === 0 ? "network" : `http_${row.status}`);
 }
 
 /** Aggregates request rows for the dashboard API. */
@@ -310,6 +601,9 @@ export function collectStats(
 ): StatsResponse {
   const config = rangeConfig(options.range, now);
   const limit = Math.min(200, Math.max(1, Math.floor(options.limit ?? 50)));
+  const tzOffset = Number.isFinite(options.tzOffset)
+    ? Math.max(-840, Math.min(840, Math.round(options.tzOffset ?? 0)))
+    : 0;
   const where = ["ts >= ?", "ts <= ?"];
   const bindings: SqlValue[] = [config.since, config.until];
   if (options.keyId) {
@@ -320,94 +614,111 @@ export function collectStats(
     where.push("model = ?");
     bindings.push(options.model);
   }
-  const rawRows = exec(
+  const rows = exec(
     `SELECT * FROM requests WHERE ${where.join(" AND ")} ORDER BY ts DESC, id DESC`,
     ...bindings,
-  );
-  const rows = rawRows.map(rowToRecent);
+  ).map(rowToRecent);
 
-  const errors = rows.filter((row) => row.status >= 400).length;
-  const requests = rows.length;
-  const msValues = rows.map((row) => row.ms);
-  const ttftValues = rows
-    .map((row) => row.ttftMs)
-    .filter((value): value is number => value !== null);
-  const tpsValues = rows
-    .map((row) => row.tokensPerSec)
-    .filter((value): value is number => value !== null && value > 0);
-  const summary: StatsSummary = {
-    requests,
-    errors,
-    errorRate: requests > 0 ? round(errors / requests, 4) : 0,
-    inputTokens: rows.reduce((sum, row) => sum + row.inputTokens, 0),
-    outputTokens: rows.reduce((sum, row) => sum + row.outputTokens, 0),
-    totalTokens: rows.reduce((sum, row) => sum + row.totalTokens, 0),
-    avgMs: round(average(msValues), 2),
-    p50Ms: round(percentile(msValues, 50), 2),
-    p95Ms: round(percentile(msValues, 95), 2),
-    avgTtftMs: round(average(ttftValues), 2),
-    p50TtftMs: round(percentile(ttftValues, 50), 2),
-    p95TtftMs: round(percentile(ttftValues, 95), 2),
-    avgTokensPerSec: round(average(tpsValues), 2),
-    requestBytes: rows.reduce((sum, row) => sum + row.requestBytes, 0),
-    responseBytes: rows.reduce((sum, row) => sum + row.responseBytes, 0),
-    audioSeconds: round(
-      rows.reduce((sum, row) => sum + (row.audioSeconds ?? 0), 0),
-      2,
-    ),
-  };
-
-  const buckets = new Map<
-    number,
-    {
-      requests: number;
-      errors: number;
-      inputTokens: number;
-      outputTokens: number;
-      ms: number;
-      ttftSum: number;
-      ttftCount: number;
-    }
-  >();
   const bucketStart =
     Math.floor(config.since / config.bucketMs) * config.bucketMs;
-  for (let t = bucketStart; t <= config.until; t += config.bucketMs) {
-    buckets.set(t, {
-      requests: 0,
-      errors: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      ms: 0,
-      ttftSum: 0,
-      ttftCount: 0,
+  const bucketCount =
+    Math.floor((config.until - bucketStart) / config.bucketMs) + 1;
+  const bucketIndex = (ts: number) =>
+    Math.floor((ts - bucketStart) / config.bucketMs);
+  /** Hands each bucket the part of a request's [ts - ms, ts] span inside it. */
+  const splitBusy: BusySplitter = (row, add) => {
+    const start = row.ts - row.ms;
+    const first = Math.max(0, bucketIndex(start));
+    const last = Math.min(bucketCount - 1, bucketIndex(row.ts));
+    for (let index = first; index <= last; index++) {
+      const from = Math.max(start, bucketStart + index * config.bucketMs);
+      const to = Math.min(row.ts, bucketStart + (index + 1) * config.bucketMs);
+      if (to > from) add(index, to - from);
+    }
+  };
+
+  const total = newAcc();
+  const buckets = Array.from({ length: bucketCount }, newAcc);
+  for (const row of rows) {
+    addRow(total, row);
+    const own = buckets[bucketIndex(row.ts)];
+    if (own) addRow(own, row, 0);
+    splitBusy(row, (index, ms) => {
+      const bucket = buckets[index];
+      if (bucket) bucket.busyMs += ms;
     });
   }
-  for (const row of rows) {
-    const bucket = Math.floor(row.ts / config.bucketMs) * config.bucketMs;
-    const entry = buckets.get(bucket);
-    if (!entry) continue;
-    entry.requests += 1;
-    if (row.status >= 400) entry.errors += 1;
-    entry.inputTokens += row.inputTokens;
-    entry.outputTokens += row.outputTokens;
-    entry.ms += row.ms;
-    if (row.ttftMs !== null) {
-      entry.ttftSum += row.ttftMs;
-      entry.ttftCount += 1;
-    }
-  }
-  const series: StatsPoint[] = [...buckets.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([t, entry]) => ({
-      t,
-      requests: entry.requests,
-      errors: entry.errors,
-      inputTokens: entry.inputTokens,
-      outputTokens: entry.outputTokens,
-      avgMs: entry.requests > 0 ? round(entry.ms / entry.requests, 2) : 0,
-      avgTtftMs:
-        entry.ttftCount > 0 ? round(entry.ttftSum / entry.ttftCount, 2) : null,
-    }));
+  const peaks = peakConcurrency(
+    rows,
+    bucketStart,
+    config.bucketMs,
+    bucketCount,
+  );
+
+  const requests = total.requests;
+  const summary: StatsSummary = {
+    requests,
+    errors: total.errors,
+    errorRate: requests > 0 ? round(total.errors / requests, 4) : 0,
+    successRate: requests > 0 ? round(total.s2xx / requests, 4) : 0,
+    inputTokens: total.inputTokens,
+    outputTokens: total.outputTokens,
+    totalTokens: rows.reduce((sum, row) => sum + row.totalTokens, 0),
+    cachedTokens: total.cachedTokens,
+    cacheRate:
+      total.inputTokens > 0
+        ? round(Math.min(1, total.cachedTokens / total.inputTokens), 4)
+        : 0,
+    avgInputTokens: requests > 0 ? round(total.inputTokens / requests, 1) : 0,
+    avgOutputTokens: requests > 0 ? round(total.outputTokens / requests, 1) : 0,
+    avgMs: round(average(total.ms), 2),
+    p50Ms: round(percentile(total.ms, 50), 2),
+    p95Ms: round(percentile(total.ms, 95), 2),
+    p99Ms: round(percentile(total.ms, 99), 2),
+    avgTtftMs: round(average(total.ttft), 2),
+    p50TtftMs: round(percentile(total.ttft, 50), 2),
+    p95TtftMs: round(percentile(total.ttft, 95), 2),
+    p99TtftMs: round(percentile(total.ttft, 99), 2),
+    avgTokensPerSec: round(average(total.tps), 2),
+    p50TokensPerSec: round(percentile(total.tps, 50), 2),
+    requestBytes: total.requestBytes,
+    responseBytes: total.responseBytes,
+    audioSeconds: round(total.audioSeconds, 2),
+    streamRate: requests > 0 ? round(total.streamed / requests, 4) : 0,
+    busyMs: Math.round(total.busyMs),
+    peakConcurrency: Math.max(0, ...peaks),
+    uniqueModels: new Set(rows.map((row) => row.model).filter(Boolean)).size,
+    uniqueKeys: new Set(rows.map((row) => row.keyId).filter(Boolean)).size,
+  };
+
+  const series: StatsPoint[] = buckets.map((acc, index) => {
+    const hasTtft = acc.ttft.length > 0;
+    return {
+      t: bucketStart + index * config.bucketMs,
+      requests: acc.requests,
+      errors: acc.errors,
+      s2xx: acc.s2xx,
+      s4xx: acc.s4xx,
+      s5xx: acc.s5xx,
+      inputTokens: acc.inputTokens,
+      outputTokens: acc.outputTokens,
+      cachedTokens: acc.cachedTokens,
+      avgMs: round(average(acc.ms), 2),
+      p50Ms: round(percentile(acc.ms, 50), 2),
+      p95Ms: round(percentile(acc.ms, 95), 2),
+      avgTtftMs: hasTtft ? round(average(acc.ttft), 2) : null,
+      p50TtftMs: hasTtft ? round(percentile(acc.ttft, 50), 2) : null,
+      p95TtftMs: hasTtft ? round(percentile(acc.ttft, 95), 2) : null,
+      p50TokensPerSec:
+        acc.tps.length > 0 ? round(percentile(acc.tps, 50), 2) : null,
+      requestBytes: acc.requestBytes,
+      responseBytes: acc.responseBytes,
+      audioSeconds: round(acc.audioSeconds, 2),
+      streamed: acc.streamed,
+      busyMs: Math.round(acc.busyMs),
+      peakConcurrency: peaks[index] ?? 0,
+    };
+  });
 
   const statusCounts = new Map<number, number>();
   for (const row of rows) {
@@ -417,6 +728,34 @@ export function collectStats(
     .map(([status, count]) => ({ status, count }))
     .sort((a, b) => b.count - a.count || a.status - b.status);
 
+  const heatmap = Array.from({ length: 7 }, () =>
+    new Array<number>(24).fill(0),
+  );
+  for (const row of rows) {
+    const local = new Date(row.ts - tzOffset * 60_000);
+    const day = heatmap[local.getUTCDay()];
+    if (day) day[local.getUTCHours()] = (day[local.getUTCHours()] ?? 0) + 1;
+  }
+
+  const tokenRows = rows.filter((row) => row.totalTokens > 0);
+  const stride = Math.max(1, Math.ceil(tokenRows.length / 600));
+  const scatter: ScatterPoint[] = [];
+  for (let index = 0; index < tokenRows.length; index += stride) {
+    const row = tokenRows[index];
+    if (!row) continue;
+    scatter.push({
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      ms: row.ms,
+      ttftMs: row.ttftMs,
+      tokensPerSec: row.tokensPerSec,
+      model: row.model,
+      status: row.status,
+    });
+  }
+
+  const modelKey = (row: StatsRecent) => row.model || "(none)";
+  const keyKey = (row: StatsRecent) => row.keyName ?? "anonymous";
   return {
     range: config.range,
     since: config.since,
@@ -426,10 +765,156 @@ export function collectStats(
     summary,
     series,
     models: groupRows(rows, (row) => row.model || null),
-    keys: groupRows(rows, (row) => row.keyName ?? "anonymous"),
+    keys: groupRows(rows, keyKey),
     upstreams: groupRows(rows, (row) => row.upstream),
     endpoints: groupRows(rows, (row) => row.endpointKind),
+    clients: groupRows(rows, (row) => row.client ?? "unknown").slice(0, 20),
+    paths: groupRows(rows, (row) => `${row.method} ${row.path}`).slice(0, 20),
+    stopReasons: groupRows(rows, (row) => row.stopReason),
+    errorTypes: groupRows(rows, errorLabel),
+    authKinds: groupRows(rows, (row) => row.authKind),
     statuses,
+    stacks: {
+      model: buildStack(rows, modelKey, bucketIndex, bucketCount, splitBusy),
+      upstream: buildStack(
+        rows,
+        (row) => row.upstream,
+        bucketIndex,
+        bucketCount,
+        splitBusy,
+      ),
+      key: buildStack(rows, keyKey, bucketIndex, bucketCount, splitBusy),
+      endpoint: buildStack(
+        rows,
+        (row) => row.endpointKind,
+        bucketIndex,
+        bucketCount,
+        splitBusy,
+      ),
+    },
+    histograms: {
+      latency: histogram(total.ms, EDGES.latency),
+      ttft: histogram(total.ttft, EDGES.ttft),
+      tokensPerSec: histogram(total.tps, EDGES.tokensPerSec),
+      inputTokens: histogram(
+        tokenRows.map((row) => row.inputTokens).filter((v) => v > 0),
+        EDGES.inputTokens,
+      ),
+      outputTokens: histogram(
+        tokenRows.map((row) => row.outputTokens).filter((v) => v > 0),
+        EDGES.outputTokens,
+      ),
+    },
+    heatmap,
+    scatter,
     recent: rows.slice(0, limit),
+  };
+}
+
+function distinct(exec: SqlExec, column: string, since: number): string[] {
+  return exec(
+    `SELECT ${column} AS v, COUNT(*) AS n FROM requests WHERE ts >= ? AND ${column} IS NOT NULL GROUP BY ${column} ORDER BY n DESC LIMIT 100`,
+    since,
+  ).map((row) => String(row.v));
+}
+
+/** Filtered request log with a volume series over every matching row. */
+export function collectLogs(
+  exec: SqlExec,
+  options: LogsOptions = {},
+  now = Date.now(),
+): LogsResponse {
+  const config = rangeConfig(options.range, now);
+  const limit = Math.min(1000, Math.max(1, Math.floor(options.limit ?? 200)));
+  const where = ["ts >= ?", "ts <= ?"];
+  const bindings: SqlValue[] = [config.since, config.until];
+  const status = options.status?.trim();
+  if (status && /^[1-5]xx$/.test(status)) {
+    const base = Number(status[0]) * 100;
+    where.push("status >= ? AND status < ?");
+    bindings.push(base, base + 100);
+  } else if (status === "error") {
+    where.push("(status >= 400 OR status = 0)");
+  } else if (status && /^\d{1,3}$/.test(status)) {
+    where.push("status = ?");
+    bindings.push(Number(status));
+  }
+  for (const [column, value] of [
+    ["model", options.model],
+    ["upstream", options.upstream],
+    ["key_name", options.key],
+    ["endpoint_kind", options.endpoint],
+  ] as const) {
+    if (value) {
+      where.push(`${column} = ?`);
+      bindings.push(value);
+    }
+  }
+  if (options.stream === "true" || options.stream === "false") {
+    where.push("stream = ?");
+    bindings.push(options.stream === "true" ? 1 : 0);
+  }
+  if (options.minMs && Number.isFinite(options.minMs) && options.minMs > 0) {
+    where.push("ms >= ?");
+    bindings.push(options.minMs);
+  }
+  const q = options.q?.trim().slice(0, 200);
+  if (q) {
+    const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    where.push(
+      "(request_id LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR upstream LIKE ? ESCAPE '\\' OR key_name LIKE ? ESCAPE '\\' OR client LIKE ? ESCAPE '\\' OR error_type LIKE ? ESCAPE '\\')",
+    );
+    bindings.push(like, like, like, like, like, like, like);
+  }
+  const clause = where.join(" AND ");
+  const bucketStart =
+    Math.floor(config.since / config.bucketMs) * config.bucketMs;
+  const bucketCount =
+    Math.floor((config.until - bucketStart) / config.bucketMs) + 1;
+  const series = Array.from({ length: bucketCount }, (_, index) => ({
+    t: bucketStart + index * config.bucketMs,
+    requests: 0,
+    errors: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+  }));
+  let total = 0;
+  for (const row of exec(
+    `SELECT CAST((ts - ?) / ? AS INTEGER) AS b, COUNT(*) AS n,
+       SUM(CASE WHEN status >= 400 OR status = 0 THEN 1 ELSE 0 END) AS e,
+       SUM(input_tokens) AS i, SUM(output_tokens) AS o
+     FROM requests WHERE ${clause} GROUP BY b`,
+    bucketStart,
+    config.bucketMs,
+    ...bindings,
+  )) {
+    total += num(row.n);
+    const point = series[num(row.b)];
+    if (!point) continue;
+    point.requests = num(row.n);
+    point.errors = num(row.e);
+    point.inputTokens = num(row.i);
+    point.outputTokens = num(row.o);
+  }
+  const rows = exec(
+    `SELECT * FROM requests WHERE ${clause} ORDER BY ts DESC, id DESC LIMIT ?`,
+    ...bindings,
+    limit,
+  ).map(rowToRecent);
+  const facetSince = now - 30 * 86_400_000;
+  return {
+    range: config.range,
+    since: config.since,
+    until: config.until,
+    bucketMs: config.bucketMs,
+    total,
+    series,
+    facets: {
+      models: distinct(exec, "model", facetSince),
+      upstreams: distinct(exec, "upstream", facetSince),
+      keys: distinct(exec, "key_name", facetSince),
+      endpoints: distinct(exec, "endpoint_kind", facetSince),
+    },
+    rows,
   };
 }

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { defaultUpstream, findUpstream, parseUpstreams } from "../src/env";
-import { percentile, rangeConfig, round } from "../src/stats";
+import {
+  histogram,
+  peakConcurrency,
+  percentile,
+  rangeConfig,
+  round,
+} from "../src/stats";
 import { modelMatches } from "../src/upstreams";
 
 describe("upstream config", () => {
@@ -79,5 +85,20 @@ describe("stats helpers", () => {
     expect(percentile([1, 2, 3, 4, 5], 50)).toBe(3);
     expect(percentile([1, 2, 3, 4, 5], 95)).toBe(5);
     expect(round(1.2345, 2)).toBe(1.23);
+  });
+
+  it("counts concurrency from finish times and bins edge values upward", () => {
+    // Requests occupy [ts - ms, ts]: back-to-back requests do not overlap, and
+    // a request spanning a bucket with no events still counts in it.
+    const rows = [
+      { ts: 10, ms: 10 },
+      { ts: 15, ms: 10 },
+      { ts: 20, ms: 10 },
+      { ts: 250, ms: 200 },
+    ];
+    expect(peakConcurrency(rows, 0, 100, 3)).toEqual([2, 1, 1]);
+    const bins = histogram([0, 99, 100, 5_000], [0, 100, 1_000]);
+    expect(bins.map((bin) => bin.count)).toEqual([2, 1, 1]);
+    expect(bins.at(-1)?.hi).toBeNull();
   });
 });

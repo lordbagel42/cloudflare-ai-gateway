@@ -606,8 +606,30 @@ add("get", "/api/stats", async ({ request }) => {
     keyId: params.get("keyId") || undefined,
     model: params.get("model") || undefined,
     limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
+    tzOffset: Number(params.get("tz")) || 0,
   });
   return jsonResponse(result);
+});
+add("get", "/api/logs", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const params = new URL(request.url).searchParams;
+  const text = (name: string) => params.get(name) || undefined;
+  const stub = env.STATS.get(env.STATS.idFromName("global"));
+  return jsonResponse(
+    await stub.logs({
+      range: text("range"),
+      q: text("q"),
+      status: text("status"),
+      model: text("model"),
+      upstream: text("upstream"),
+      key: text("key"),
+      endpoint: text("endpoint"),
+      stream: text("stream"),
+      minMs: Number(params.get("minMs")) || undefined,
+      limit: Number(params.get("limit")) || undefined,
+    }),
+  );
 });
 add("delete", "/api/stats", async ({ request }) => {
   const env = appEnv(request);
