@@ -32,6 +32,7 @@ export interface ScopeDraft {
   maxOutput: string;
   ips: string;
   observability: boolean;
+  host: string;
 }
 
 export function toDraft(scope: TokenScope | null | undefined): ScopeDraft {
@@ -48,6 +49,7 @@ export function toDraft(scope: TokenScope | null | undefined): ScopeDraft {
     maxOutput: scope?.maxOutputTokens ? String(scope.maxOutputTokens) : "",
     ips: scope?.ips?.join(", ") ?? "",
     observability: scope?.observability === true,
+    host: scope?.host ?? "",
   };
 }
 
@@ -84,6 +86,7 @@ export function fromDraft(draft: ScopeDraft): TokenScope | null {
   const ips = list(draft.ips);
   if (ips.length) scope.ips = ips;
   if (draft.observability) scope.observability = true;
+  if (draft.host.trim()) scope.host = draft.host.trim();
   return Object.keys(scope).length ? scope : null;
 }
 
@@ -104,5 +107,6 @@ export function scopeChips(scope: TokenScope | null): string[] {
   if (scope.maxOutputTokens) chips.push(`≤${scope.maxOutputTokens} out`);
   if (scope.ips) chips.push(...scope.ips);
   if (scope.observability) chips.push("reads logs");
+  if (scope.host) chips.push(`reports ${scope.host}`);
   return chips;
 }

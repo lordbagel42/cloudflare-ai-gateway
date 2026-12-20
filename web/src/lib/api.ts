@@ -40,6 +40,56 @@ export interface TokenScope {
   ips?: string[];
   /** Grant: read logs, runs, traces, and stats (gw CLI, MCP). */
   observability?: boolean;
+  /** Grant: report system metrics (gw agent) as this host. */
+  host?: string;
+}
+
+export interface HostGpu {
+  name: string;
+  util: number | null;
+  vramUsed: number | null;
+  vramTotal: number | null;
+  temp: number | null;
+  power: number | null;
+  powerLimit: number | null;
+  fan: number | null;
+}
+
+export interface HostSample {
+  ts: number;
+  host: string;
+  cpu: number | null;
+  load1: number | null;
+  cores: number | null;
+  cpuTemp: number | null;
+  memUsed: number | null;
+  memTotal: number | null;
+  swapUsed: number | null;
+  swapTotal: number | null;
+  diskUsed: number | null;
+  diskTotal: number | null;
+  netRx: number | null;
+  netTx: number | null;
+  uptime: number | null;
+  os: string | null;
+  agent: string | null;
+  gpus: HostGpu[];
+  procs: Array<{ name: string; rss: number }>;
+}
+
+export interface HostReport {
+  host: string;
+  online: boolean;
+  latest: HostSample;
+  samples: number;
+  series: Record<string, Array<number | null>>;
+}
+
+export interface HostsResponse {
+  range: string;
+  bucketMs: number;
+  times: number[];
+  hosts: HostReport[];
 }
 
 export interface TokenCreated {
@@ -556,6 +606,8 @@ export function formatUsd(value: number): string {
 
 export function formatBytes(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0 B";
+  if (value >= 1024 ** 4) return `${(value / 1024 ** 4).toFixed(1)} TB`;
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
   if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
   if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${Math.round(value)} B`;

@@ -34,6 +34,10 @@ function toggle(list: string[], value: string): string[] {
     <span><strong>Can read logs, runs, traces, and stats</strong> <span class="faint">· for the gw CLI, the MCP server, and debugging agents. Includes captured prompts and audio.</span></span>
   </label>
   <label class="field">
+    <span class="field-label">Reports metrics as host <span class="faint">· for gw agent on a model machine, such as legion; leave empty otherwise</span></span>
+    <input class="input mono" placeholder="Not a host agent" bind:value={draft.host} />
+  </label>
+  <label class="field">
     <span class="field-label">Models <span class="faint">· ids or patterns like qwen3-*; empty allows all</span></span>
     <input class="input" placeholder="Any model" bind:value={draft.models} />
   </label>
