@@ -1,4 +1,10 @@
-import { formatBytes, formatMs, formatNumber, formatTokens } from "#lib/api";
+import {
+  formatBytes,
+  formatMs,
+  formatNumber,
+  formatTokens,
+  formatUsd,
+} from "#lib/api";
 
 /** Category colors, in Geist order; the last one is reserved for "other". */
 export const PALETTE = [
@@ -34,6 +40,7 @@ export const fmt = {
   tokens: (value: number) => formatTokens(value),
   ms: (value: number) => (value > 0 ? formatMs(value) : "0"),
   bytes: (value: number) => formatBytes(value),
+  usd: (value: number) => formatUsd(value),
   percent: (value: number) => `${(value * 100).toFixed(value < 0.1 ? 1 : 0)}%`,
   tps: (value: number) => `${value.toFixed(value < 10 ? 1 : 0)}`,
   seconds: (value: number) =>
@@ -74,8 +81,9 @@ export function stackSeries(
     requests: number[][];
     tokens: number[][];
     busyMs: number[][];
+    cost: number[][];
   },
-  metric: "requests" | "tokens" | "busyMs",
+  metric: "requests" | "tokens" | "busyMs" | "cost",
 ) {
   return stack.keys.map((key, index) => ({
     label: key,

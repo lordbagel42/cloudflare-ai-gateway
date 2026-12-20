@@ -205,6 +205,23 @@ export const openApiSpec = {
           audioSeconds: { type: "number" },
         },
       },
+      Prices: {
+        type: "object",
+        properties: {
+          prices: {
+            type: "object",
+            description: "USD per million tokens, keyed by model id.",
+            additionalProperties: {
+              type: "object",
+              properties: {
+                input: { type: "number" },
+                cached: { type: "number" },
+                output: { type: "number" },
+              },
+            },
+          },
+        },
+      },
       StatsResponse: {
         type: "object",
         properties: {
@@ -1233,6 +1250,32 @@ export const openApiSpec = {
             type: "object",
             properties: { removed: { type: "integer" } },
           }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/prices": {
+      get: {
+        tags: ["Analytics"],
+        summary: "Per-model prices used for the cost equivalent",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Prices", {
+            $ref: "#/components/schemas/Prices",
+          }),
+          "401": errorResponse,
+        },
+      },
+      put: {
+        tags: ["Analytics"],
+        summary: "Replace per-model prices (USD per million tokens)",
+        security: sessionSecurity,
+        requestBody: jsonBody({ $ref: "#/components/schemas/Prices" }),
+        responses: {
+          "200": jsonResponse("Prices", {
+            $ref: "#/components/schemas/Prices",
+          }),
+          "400": errorResponse,
           "401": errorResponse,
         },
       },

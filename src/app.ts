@@ -158,6 +158,7 @@ async function requireProxyAuth(
     tokenId: auth.token.id,
     tokenName: auth.token.name,
     userId: auth.userId,
+    parentId: auth.token.parent_id,
   };
 }
 
@@ -209,7 +210,7 @@ const app = new Elysia({ name: "gateway", precompile: true });
  * inline handler path instead of runtime `new Function`, which workerd blocks.
  */
 function add(
-  method: "get" | "post" | "patch" | "delete" | "all",
+  method: "get" | "post" | "put" | "patch" | "delete" | "all",
   path: string,
   handler: RouteHandler,
 ): void {
@@ -637,6 +638,48 @@ add("delete", "/api/stats", async ({ request }) => {
   assertSameOrigin(request);
   const stub = env.STATS.get(env.STATS.idFromName("global"));
   return jsonResponse({ removed: await stub.reset() });
+});
+add("get", "/api/prices", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const stub = env.STATS.get(env.STATS.idFromName("global"));
+  return jsonResponse({ prices: await stub.getPrices() });
+});
+add("put", "/api/prices", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  assertSameOrigin(request);
+  const body = await readJsonObject(request);
+  const input = body.prices;
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new HttpError(400, "prices must be an object keyed by model", {
+      code: "invalid_field",
+    });
+  }
+  const prices: Record<
+    string,
+    { input: number; cached: number; output: number }
+  > = {};
+  for (const [model, raw] of Object.entries(input as Record<string, unknown>)) {
+    const entry = (raw ?? {}) as Record<string, unknown>;
+    const rate = (field: string) => {
+      const value = Number(entry[field] ?? 0);
+      if (!Number.isFinite(value) || value < 0 || value > 1_000_000) {
+        throw new HttpError(400, `Invalid ${field} price for ${model}`, {
+          code: "invalid_field",
+        });
+      }
+      return value;
+    };
+    if (!model || model.length > 200) continue;
+    prices[model] = {
+      input: rate("input"),
+      cached: rate("cached"),
+      output: rate("output"),
+    };
+  }
+  const stub = env.STATS.get(env.STATS.idFromName("global"));
+  return jsonResponse({ prices: await stub.setPrices(prices) });
 });
 add("get", "/api/upstreams", async ({ request }) => {
   const env = appEnv(request);

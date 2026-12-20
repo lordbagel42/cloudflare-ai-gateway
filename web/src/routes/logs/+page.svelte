@@ -10,6 +10,7 @@ import {
   formatRelative,
   type LogsResponse,
   type StatsRecent,
+  formatUsd,
 } from "#lib/api";
 import { fmt } from "#lib/charts";
 import Icon from "#lib/components/Icon.svelte";
@@ -319,6 +320,12 @@ async function copy(text: string) {
             <dt>Input tokens</dt><dd>{formatNumber(selected.inputTokens)}</dd>
             <dt>Cached tokens</dt><dd>{formatNumber(selected.cachedTokens)}{selected.inputTokens > 0 && selected.cachedTokens > 0 ? ` (${fmt.percent(Math.min(1, selected.cachedTokens / selected.inputTokens))})` : ""}</dd>
             <dt>Output tokens</dt><dd>{formatNumber(selected.outputTokens)}</dd>
+            {#if selected.reasoningTokens}<dt>Reasoning tokens</dt><dd>{formatNumber(selected.reasoningTokens)}</dd>{/if}
+            {#if selected.messages !== null}<dt>Messages</dt><dd>{selected.messages}</dd>{/if}
+            {#if selected.thinking}<dt>Thinking</dt><dd>{selected.thinking}</dd>{/if}
+            {#if selected.effort}<dt>Effort</dt><dd>{selected.effort}</dd>{/if}
+            {#if selected.toolCalls > 0}<dt>Tool calls</dt><dd>{selected.toolNames?.split(",").map((t) => t.replace(":", " ×")).join(", ") ?? selected.toolCalls}</dd>{/if}
+            {#if selected.costUsd > 0}<dt>Cost equivalent</dt><dd>{formatUsd(selected.costUsd)}</dd>{/if}
             {#if selected.audioSeconds}<dt>Audio</dt><dd>{selected.audioSeconds.toFixed(2)}s</dd>{/if}
             <dt>Request size</dt><dd>{formatBytes(selected.requestBytes)}</dd>
             <dt>Response size</dt><dd>{formatBytes(selected.responseBytes)}</dd>

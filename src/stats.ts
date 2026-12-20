@@ -76,6 +76,16 @@ export interface StatsSummary {
   peakConcurrency: number;
   uniqueModels: number;
   uniqueKeys: number;
+  maxMs: number;
+  toolCalls: number;
+  /** Requests whose response called at least one tool. */
+  toolRequests: number;
+  avgMessages: number;
+  maxMessages: number;
+  reasoningTokens: number;
+  /** Share of chat requests that reasoned (0–1). */
+  thinkingRate: number;
+  costUsd: number;
 }
 
 export interface StatsPoint {
@@ -101,6 +111,8 @@ export interface StatsPoint {
   streamed: number;
   busyMs: number;
   peakConcurrency: number;
+  toolCalls: number;
+  costUsd: number;
 }
 
 export interface StatsGroup {
@@ -118,6 +130,8 @@ export interface StatsGroup {
   avgTokensPerSec: number | null;
   busyMs: number;
   lastTs: number;
+  toolCalls: number;
+  costUsd: number;
 }
 
 /** Per-bucket values for the top keys of one dimension, plus "other". */
@@ -126,6 +140,13 @@ export interface StatsStack {
   requests: number[][];
   tokens: number[][];
   busyMs: number[][];
+  cost: number[][];
+}
+
+export interface ToolStat {
+  name: string;
+  calls: number;
+  requests: number;
 }
 
 export interface HistogramBin {
@@ -170,6 +191,15 @@ export interface StatsRecent {
   responseBytes: number;
   audioSeconds: number | null;
   authKind: string;
+  parentKeyId: string | null;
+  effort: string | null;
+  thinking: string | null;
+  messages: number | null;
+  toolCalls: number;
+  toolNames: string | null;
+  reasoningTokens: number | null;
+  /** Cost equivalent at the configured per-model prices. */
+  costUsd: number;
 }
 
 export interface StatsResponse {
@@ -207,6 +237,11 @@ export interface StatsResponse {
   heatmap: number[][];
   scatter: ScatterPoint[];
   recent: StatsRecent[];
+  tools: ToolStat[];
+  efforts: StatsGroup[];
+  thinking: StatsGroup[];
+  /** Per-model prices behind costUsd, USD per million tokens. */
+  prices: Record<string, Price>;
 }
 
 export interface StatsOptions {
@@ -216,6 +251,7 @@ export interface StatsOptions {
   limit?: number;
   /** Minutes behind UTC, as returned by Date.prototype.getTimezoneOffset. */
   tzOffset?: number;
+  prices?: Record<string, Price>;
 }
 
 export interface LogsOptions {
@@ -229,6 +265,7 @@ export interface LogsOptions {
   stream?: string;
   minMs?: number;
   limit?: number;
+  prices?: Record<string, Price>;
 }
 
 export interface LogsResponse {
@@ -280,11 +317,75 @@ export const SCHEMA = `CREATE TABLE IF NOT EXISTS requests (
   request_bytes INTEGER NOT NULL DEFAULT 0,
   response_bytes INTEGER NOT NULL DEFAULT 0,
   audio_seconds REAL,
-  auth_kind TEXT NOT NULL DEFAULT 'api_key'
+  auth_kind TEXT NOT NULL DEFAULT 'api_key',
+  parent_key_id TEXT,
+  effort TEXT,
+  thinking TEXT,
+  messages INTEGER,
+  tool_calls INTEGER NOT NULL DEFAULT 0,
+  tool_names TEXT,
+  reasoning_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts DESC);
 CREATE INDEX IF NOT EXISTS requests_key ON requests (key_id, ts DESC);
-CREATE INDEX IF NOT EXISTS requests_model ON requests (model, ts DESC);`;
+CREATE INDEX IF NOT EXISTS requests_model ON requests (model, ts DESC);
+CREATE TABLE IF NOT EXISTS prices (
+  model TEXT PRIMARY KEY,
+  input REAL NOT NULL,
+  cached REAL NOT NULL,
+  output REAL NOT NULL
+);`;
+
+/** Columns added after the first release, applied to existing tables. */
+const ADDED_COLUMNS: Array<[string, string]> = [
+  ["parent_key_id", "TEXT"],
+  ["effort", "TEXT"],
+  ["thinking", "TEXT"],
+  ["messages", "INTEGER"],
+  ["tool_calls", "INTEGER NOT NULL DEFAULT 0"],
+  ["tool_names", "TEXT"],
+  ["reasoning_tokens", "INTEGER"],
+];
+
+export function migrate(exec: SqlExec): void {
+  const have = new Set(
+    exec("PRAGMA table_info(requests)").map((row) => String(row.name)),
+  );
+  for (const [name, type] of ADDED_COLUMNS) {
+    if (!have.has(name))
+      exec(`ALTER TABLE requests ADD COLUMN ${name} ${type}`);
+  }
+  exec(
+    "CREATE INDEX IF NOT EXISTS requests_parent ON requests (parent_key_id, ts DESC)",
+  );
+}
+
+/** USD per million tokens; cached input is billed at its own rate. */
+export interface Price {
+  input: number;
+  cached: number;
+  output: number;
+}
+
+export function rowCost(
+  row: {
+    model: string | null;
+    inputTokens: number;
+    cachedTokens: number;
+    outputTokens: number;
+  },
+  prices: Record<string, Price>,
+): number {
+  const price = row.model ? prices[row.model] : undefined;
+  if (!price) return 0;
+  const cached = Math.min(row.cachedTokens, row.inputTokens);
+  return (
+    ((row.inputTokens - cached) * price.input +
+      cached * price.cached +
+      row.outputTokens * price.output) /
+    1_000_000
+  );
+}
 
 export type SqlValue = string | number | null;
 export type SqlExec = (
@@ -298,8 +399,10 @@ export function insertRecord(exec: SqlExec, record: RequestRecord): void {
       ts, request_id, key_id, key_name, user_id, upstream, method, path,
       endpoint_kind, model, client, stream, status, error_type, stop_reason,
       ms, ttft_ms, input_tokens, output_tokens, total_tokens, cached_tokens,
-      tokens_per_sec, request_bytes, response_bytes, audio_seconds, auth_kind
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      tokens_per_sec, request_bytes, response_bytes, audio_seconds, auth_kind,
+      parent_key_id, effort, thinking, messages, tool_calls, tool_names,
+      reasoning_tokens
+    ) VALUES (${new Array(33).fill("?").join(", ")})`,
     record.ts,
     record.requestId,
     record.keyId,
@@ -326,6 +429,13 @@ export function insertRecord(exec: SqlExec, record: RequestRecord): void {
     record.responseBytes,
     record.audioSeconds,
     record.authKind,
+    record.parentKeyId ?? null,
+    record.effort ?? null,
+    record.thinking ?? null,
+    record.messages ?? null,
+    record.toolCalls ?? 0,
+    record.toolNames ?? null,
+    record.reasoningTokens ?? null,
   );
 }
 
@@ -367,6 +477,14 @@ function rowToRecent(row: Record<string, unknown>): StatsRecent {
     responseBytes: num(row.response_bytes),
     audioSeconds: optNum(row.audio_seconds),
     authKind: String(row.auth_kind ?? "api_key"),
+    parentKeyId: row.parent_key_id == null ? null : String(row.parent_key_id),
+    effort: row.effort == null ? null : String(row.effort),
+    thinking: row.thinking == null ? null : String(row.thinking),
+    messages: optNum(row.messages),
+    toolCalls: num(row.tool_calls),
+    toolNames: row.tool_names == null ? null : String(row.tool_names),
+    reasoningTokens: optNum(row.reasoning_tokens),
+    costUsd: 0,
   };
 }
 
@@ -390,6 +508,11 @@ interface Acc {
   streamed: number;
   busyMs: number;
   lastTs: number;
+  toolCalls: number;
+  toolRequests: number;
+  costUsd: number;
+  reasoningTokens: number;
+  messages: number[];
   ms: number[];
   ttft: number[];
   tps: number[];
@@ -411,6 +534,11 @@ function newAcc(): Acc {
     streamed: 0,
     busyMs: 0,
     lastTs: 0,
+    toolCalls: 0,
+    toolRequests: 0,
+    costUsd: 0,
+    reasoningTokens: 0,
+    messages: [],
     ms: [],
     ttft: [],
     tps: [],
@@ -433,6 +561,11 @@ function addRow(acc: Acc, row: StatsRecent, busyMs = row.ms): void {
   if (row.stream) acc.streamed += 1;
   acc.busyMs += busyMs;
   acc.lastTs = Math.max(acc.lastTs, row.ts);
+  acc.toolCalls += row.toolCalls;
+  if (row.toolCalls > 0) acc.toolRequests += 1;
+  acc.costUsd += row.costUsd;
+  acc.reasoningTokens += row.reasoningTokens ?? 0;
+  if (row.messages !== null) acc.messages.push(row.messages);
   acc.ms.push(row.ms);
   if (row.ttftMs !== null) acc.ttft.push(row.ttftMs);
   if (row.tokensPerSec !== null && row.tokensPerSec > 0) {
@@ -456,6 +589,8 @@ function finishGroup(key: string, acc: Acc): StatsGroup {
     avgTokensPerSec: acc.tps.length > 0 ? round(average(acc.tps), 2) : null,
     busyMs: Math.round(acc.busyMs),
     lastTs: acc.lastTs,
+    toolCalls: acc.toolCalls,
+    costUsd: round(acc.costUsd, 6),
   };
 }
 
@@ -510,6 +645,7 @@ function buildStack(
     requests: zeros(),
     tokens: zeros(),
     busyMs: zeros(),
+    cost: zeros(),
   };
   for (const row of rows) {
     const bucket = bucketIndex(row.ts);
@@ -518,7 +654,9 @@ function buildStack(
     const requests = stack.requests[series];
     const tokens = stack.tokens[series];
     const busy = stack.busyMs[series];
-    if (!requests || !tokens || !busy) continue;
+    const cost = stack.cost[series];
+    if (!requests || !tokens || !busy || !cost) continue;
+    cost[bucket] = (cost[bucket] ?? 0) + row.costUsd;
     requests[bucket] = (requests[bucket] ?? 0) + 1;
     tokens[bucket] = (tokens[bucket] ?? 0) + row.inputTokens + row.outputTokens;
     splitBusy(row, (index, ms) => {
@@ -618,6 +756,8 @@ export function collectStats(
     `SELECT * FROM requests WHERE ${where.join(" AND ")} ORDER BY ts DESC, id DESC`,
     ...bindings,
   ).map(rowToRecent);
+  const prices = options.prices ?? {};
+  for (const row of rows) row.costUsd = rowCost(row, prices);
 
   const bucketStart =
     Math.floor(config.since / config.bucketMs) * config.bucketMs;
@@ -689,6 +829,23 @@ export function collectStats(
     peakConcurrency: Math.max(0, ...peaks),
     uniqueModels: new Set(rows.map((row) => row.model).filter(Boolean)).size,
     uniqueKeys: new Set(rows.map((row) => row.keyId).filter(Boolean)).size,
+    maxMs: Math.max(0, ...total.ms),
+    toolCalls: total.toolCalls,
+    toolRequests: total.toolRequests,
+    avgMessages: round(average(total.messages), 1),
+    maxMessages: Math.max(0, ...total.messages),
+    reasoningTokens: total.reasoningTokens,
+    thinkingRate: (() => {
+      const decided = rows.filter((row) => row.thinking !== null);
+      return decided.length > 0
+        ? round(
+            decided.filter((row) => row.thinking === "on").length /
+              decided.length,
+            4,
+          )
+        : 0;
+    })(),
+    costUsd: round(total.costUsd, 6),
   };
 
   const series: StatsPoint[] = buckets.map((acc, index) => {
@@ -717,6 +874,8 @@ export function collectStats(
       streamed: acc.streamed,
       busyMs: Math.round(acc.busyMs),
       peakConcurrency: peaks[index] ?? 0,
+      toolCalls: acc.toolCalls,
+      costUsd: round(acc.costUsd, 6),
     };
   });
 
@@ -808,7 +967,31 @@ export function collectStats(
     heatmap,
     scatter,
     recent: rows.slice(0, limit),
+    tools: toolStats(rows),
+    efforts: groupRows(rows, (row) => row.effort),
+    thinking: groupRows(rows, (row) => row.thinking),
+    prices,
   };
+}
+
+/** Calls and requests per tool name, from the encoded tool_names column. */
+export function toolStats(rows: StatsRecent[]): ToolStat[] {
+  const tools = new Map<string, ToolStat>();
+  for (const row of rows) {
+    if (!row.toolNames) continue;
+    for (const pair of row.toolNames.split(",")) {
+      const split = pair.lastIndexOf(":");
+      const name = split > 0 ? pair.slice(0, split) : pair;
+      const calls = split > 0 ? Number(pair.slice(split + 1)) || 1 : 1;
+      const stat = tools.get(name) ?? { name, calls: 0, requests: 0 };
+      stat.calls += calls;
+      stat.requests += 1;
+      tools.set(name, stat);
+    }
+  }
+  return [...tools.values()].sort(
+    (a, b) => b.calls - a.calls || a.name.localeCompare(b.name),
+  );
 }
 
 function distinct(exec: SqlExec, column: string, since: number): string[] {
@@ -901,6 +1084,7 @@ export function collectLogs(
     ...bindings,
     limit,
   ).map(rowToRecent);
+  for (const row of rows) row.costUsd = rowCost(row, options.prices ?? {});
   const facetSince = now - 30 * 86_400_000;
   return {
     range: config.range,

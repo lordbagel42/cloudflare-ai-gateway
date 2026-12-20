@@ -8,6 +8,8 @@ import {
   insertRecord,
   type LogsOptions,
   type LogsResponse,
+  migrate,
+  type Price,
   SCHEMA,
   type SqlExec,
   type StatsOptions,
@@ -35,10 +37,12 @@ export class AuthStore extends DurableObject<Env> {
 export class StatsStore extends DurableObject<Env> {
   private cache = new Map<string, { at: number; value: StatsResponse }>();
   private lastPrune = 0;
+  private priceCache: Record<string, Price> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(SCHEMA);
+    migrate(this.exec);
   }
 
   private exec: SqlExec = (sql, ...bindings) => {
@@ -68,6 +72,39 @@ export class StatsStore extends DurableObject<Env> {
     }
   }
 
+  getPrices(): Record<string, Price> {
+    if (this.priceCache) return this.priceCache;
+    const prices: Record<string, Price> = {};
+    for (const row of this.exec("SELECT * FROM prices")) {
+      prices[String(row.model)] = {
+        input: Number(row.input),
+        cached: Number(row.cached),
+        output: Number(row.output),
+      };
+    }
+    this.priceCache = prices;
+    return prices;
+  }
+
+  /** Replaces the whole price table. */
+  setPrices(prices: Record<string, Price>): Record<string, Price> {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM prices");
+      for (const [model, p] of Object.entries(prices)) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO prices (model, input, cached, output) VALUES (?, ?, ?, ?)",
+          model,
+          p.input,
+          p.cached,
+          p.output,
+        );
+      }
+    });
+    this.priceCache = null;
+    this.cache.clear();
+    return this.getPrices();
+  }
+
   stats(options: StatsOptions = {}): StatsResponse {
     const now = Date.now();
     const key = JSON.stringify({
@@ -79,13 +116,17 @@ export class StatsStore extends DurableObject<Env> {
     });
     const hit = this.cache.get(key);
     if (hit && now - hit.at < CACHE_TTL_MS) return hit.value;
-    const value = collectStats(this.exec, options, now);
+    const value = collectStats(
+      this.exec,
+      { ...options, prices: this.getPrices() },
+      now,
+    );
     this.cache.set(key, { at: now, value });
     return value;
   }
 
   logs(options: LogsOptions = {}): LogsResponse {
-    return collectLogs(this.exec, options);
+    return collectLogs(this.exec, { ...options, prices: this.getPrices() });
   }
 }
 

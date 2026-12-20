@@ -8,6 +8,8 @@ import {
   formatNumber,
   formatRelative,
   formatTokens,
+  formatUsd,
+  type Price,
   type StatsGroup,
   type StatsResponse,
 } from "#lib/api";
@@ -67,6 +69,54 @@ const modelColor = $derived.by(() => {
 function bars(groups: StatsGroup[], detail?: (g: StatsGroup) => string): BarItem[] {
   return groups.map((g) => ({ label: g.key, value: g.requests, detail: detail?.(g) }));
 }
+
+let editingPrices = $state(false);
+let priceDraft = $state<Record<string, { input: string; cached: string; output: string }>>({});
+let savingPrices = $state(false);
+
+function openPrices() {
+  if (!stats) return;
+  const models = new Set([...stats.models.map((m) => m.key), ...Object.keys(stats.prices)]);
+  models.delete("(none)");
+  const draft: typeof priceDraft = {};
+  for (const model of [...models].sort()) {
+    const p = stats.prices[model];
+    draft[model] = {
+      input: p ? String(p.input) : "",
+      cached: p ? String(p.cached) : "",
+      output: p ? String(p.output) : "",
+    };
+  }
+  priceDraft = draft;
+  editingPrices = true;
+}
+
+async function savePrices() {
+  savingPrices = true;
+  const prices: Record<string, Price> = {};
+  for (const [model, d] of Object.entries(priceDraft)) {
+    if (!d.input && !d.cached && !d.output) continue;
+    const input = Number(d.input) || 0;
+    prices[model] = { input, cached: d.cached === "" ? input : Number(d.cached) || 0, output: Number(d.output) || 0 };
+  }
+  try {
+    await api("/api/prices", { method: "PUT", body: JSON.stringify({ prices }) });
+    editingPrices = false;
+    await load();
+  } catch (err) {
+    error = err instanceof ApiError ? err.message : "Could not save prices.";
+  } finally {
+    savingPrices = false;
+  }
+}
+
+const costByModel = $derived(
+  (stats?.models ?? [])
+    .filter((m) => m.costUsd > 0)
+    .sort((a, b) => b.costUsd - a.costUsd)
+    .map((m) => ({ label: m.key, value: m.costUsd, detail: `${formatTokens(m.inputTokens + m.outputTokens)} tok` })),
+);
+const priced = $derived(Object.keys(stats?.prices ?? {}).length > 0);
 
 const errorPct = (g: StatsGroup) =>
   g.errors > 0 ? `${Math.round((g.errors / g.requests) * 100)}% err` : "";
@@ -154,7 +204,7 @@ const errorPct = (g: StatsGroup) =>
       <div class="card chart-card">
         <div class="card-header">
           <div><div class="card-title">Request duration</div><div class="card-subtitle">p50, p95, and average per bucket</div></div>
-          <div class="chart-figure">{formatMs(stats.summary.p50Ms)}<small>p50 · p99 {formatMs(stats.summary.p99Ms)}</small></div>
+          <div class="chart-figure">{formatMs(stats.summary.p50Ms)}<small>p50 · p99 {formatMs(stats.summary.p99Ms)} · max {formatMs(stats.summary.maxMs)}</small></div>
         </div>
         <TimeChart label="Request duration" mode="line" {times} bucketMs={stats.bucketMs} format={fmt.ms} series={[
           { label: "p50", color: "#0070f3", values: series.map((p) => (p.requests > 0 ? p.p50Ms : null)) },
@@ -229,6 +279,77 @@ const errorPct = (g: StatsGroup) =>
           <div class="chart-figure">{stats.summary.busyMs > 0 ? fmt.duration(stats.summary.busyMs) : "0"}<small>busy</small></div>
         </div>
         <TimeChart label="GPU busy time by model" {times} bucketMs={stats.bucketMs} format={fmt.duration} series={stackSeries(stats.stacks.model, "busyMs")} />
+      </div>
+    </div>
+
+    <h2 class="section-title">Agents and cost</h2>
+    <div class="grid-2">
+      <div class="card chart-card">
+        <div class="card-header">
+          <div><div class="card-title">Cost equivalent by model</div><div class="card-subtitle">What this traffic would cost at the prices you set</div></div>
+          <div class="chart-head-actions">
+            <div class="chart-figure">{priced ? formatUsd(stats.summary.costUsd) : "—"}<small>{priced ? "equivalent" : "no prices set"}</small></div>
+            <button class="btn btn-sm" onclick={openPrices}>Prices</button>
+          </div>
+        </div>
+        {#if editingPrices}
+          <div class="price-editor">
+            <div class="price-row price-head"><span>Model</span><span>Input</span><span>Cached</span><span>Output</span></div>
+            {#each Object.keys(priceDraft) as model}
+              <div class="price-row">
+                <span class="mono price-model" title={model}>{model}</span>
+                <input class="input input-sm" inputmode="decimal" placeholder="0" aria-label="{model} input price" bind:value={priceDraft[model].input} />
+                <input class="input input-sm" inputmode="decimal" placeholder="= input" aria-label="{model} cached price" bind:value={priceDraft[model].cached} />
+                <input class="input input-sm" inputmode="decimal" placeholder="0" aria-label="{model} output price" bind:value={priceDraft[model].output} />
+              </div>
+            {:else}
+              <div class="chart-empty static">No models yet</div>
+            {/each}
+            <div class="price-actions">
+              <span class="muted">USD per million tokens. Empty rows are free.</span>
+              <button class="btn btn-sm" onclick={() => (editingPrices = false)}>Cancel</button>
+              <button class="btn btn-sm btn-primary" onclick={savePrices} disabled={savingPrices}>Save</button>
+            </div>
+          </div>
+        {:else}
+          <TimeChart label="Cost equivalent by model" {times} bucketMs={stats.bucketMs} format={fmt.usd} series={stackSeries(stats.stacks.model, "cost")} />
+        {/if}
+      </div>
+      <div class="card chart-card">
+        <div class="card-header">
+          <div><div class="card-title">Tool calls</div><div class="card-subtitle">Function calls the models emitted</div></div>
+          <div class="chart-figure">{formatNumber(stats.summary.toolCalls)}<small>in {formatNumber(stats.summary.toolRequests)} requests</small></div>
+        </div>
+        <TimeChart label="Tool calls" {times} bucketMs={stats.bucketMs} series={[
+          { label: "Tool calls", color: "#f5a524", values: series.map((p) => p.toolCalls) },
+        ]} />
+      </div>
+      <div class="card chart-card">
+        <div class="card-header">
+          <div><div class="card-title">Tools</div><div class="card-subtitle">Calls per tool, and how many requests used it</div></div>
+          <div class="chart-figure">{stats.summary.avgMessages > 0 ? stats.summary.avgMessages.toFixed(1) : "—"}<small>msgs/request · max {stats.summary.maxMessages}</small></div>
+        </div>
+        <BarList items={stats.tools.map((t) => ({ label: t.name, value: t.calls, detail: `${t.requests} req` }))} empty="No tool calls in this range" />
+      </div>
+      <div class="card chart-card">
+        <div class="card-header">
+          <div><div class="card-title">Reasoning</div><div class="card-subtitle">Thinking mode and requested effort</div></div>
+          <div class="chart-figure">{fmt.percent(stats.summary.thinkingRate)}<small>thought{#if stats.summary.reasoningTokens > 0}&nbsp;· {formatTokens(stats.summary.reasoningTokens)} reasoning tokens{/if}</small></div>
+        </div>
+        <div class="split-lists">
+          <div><div class="list-label">Thinking</div><BarList items={bars(stats.thinking)} empty="Not reported" limit={4} /></div>
+          <div><div class="list-label">Effort</div><BarList items={bars(stats.efforts)} empty="Not requested" limit={6} /></div>
+        </div>
+      </div>
+      <div class="card chart-card">
+        <div class="card-header">
+          <div><div class="card-title">Cost by model</div><div class="card-subtitle">Equivalent spend per model</div></div>
+        </div>
+        <BarList items={costByModel} format={fmt.usd} empty={priced ? "No priced traffic in this range" : "Set prices to see cost by model"} />
+      </div>
+      <div class="card chart-card">
+        <div class="card-header"><div><div class="card-title">Cost by API token</div><div class="card-subtitle">Equivalent spend per client</div></div></div>
+        <BarList items={stats.keys.filter((k) => k.costUsd > 0).sort((a, b) => b.costUsd - a.costUsd).map((k) => ({ label: k.key, value: k.costUsd, detail: `${formatNumber(k.requests)} req` }))} format={fmt.usd} empty={priced ? "No priced traffic in this range" : "Set prices to see cost by token"} />
       </div>
     </div>
 
@@ -343,6 +464,7 @@ const errorPct = (g: StatsGroup) =>
                   <th class="num hide-mobile">Input</th><th class="num hide-mobile">Output</th><th class="num hide-mobile">Cached</th>
                   <th class="num">P50</th><th class="num hide-mobile">P95</th><th class="num hide-mobile">P50 TTFT</th>
                   <th class="num hide-mobile">tok/s</th><th class="num hide-mobile">Busy</th>
+                  <th class="num hide-mobile">Tools</th>{#if priced}<th class="num hide-mobile">Cost</th>{/if}
                 </tr>
               </thead>
               <tbody>
@@ -359,6 +481,8 @@ const errorPct = (g: StatsGroup) =>
                     <td class="num hide-mobile">{formatMs(row.p50TtftMs)}</td>
                     <td class="num hide-mobile">{row.avgTokensPerSec === null ? "—" : row.avgTokensPerSec.toFixed(1)}</td>
                     <td class="num hide-mobile">{fmt.duration(row.busyMs)}</td>
+                    <td class="num hide-mobile">{row.toolCalls || "—"}</td>
+                    {#if priced}<td class="num hide-mobile">{formatUsd(row.costUsd)}</td>{/if}
                   </tr>
                 {/each}
               </tbody>

@@ -11,6 +11,7 @@ export interface Usage {
   totalTokens: number;
   cachedTokens: number;
   tokensPerSec?: number;
+  reasoningTokens?: number;
 }
 
 export function emptyUsage(): Usage {
@@ -24,6 +25,11 @@ export function emptyUsage(): Usage {
 
 export interface MeterResult {
   usage: Usage;
+  /** Tool calls the model made, by function name. */
+  toolCalls?: Record<string, number>;
+  reasoningTokens?: number | null;
+  /** Whether the response carried reasoning content. */
+  reasoned?: boolean;
   model?: string | null;
   stopReason?: string | null;
   ttftMs?: number | null;
@@ -49,6 +55,14 @@ export interface RequestMeta {
   requestBytes: number;
   responseBytes: number;
   authKind: string;
+  /** Token that minted the requesting short-lived token, for budgets. */
+  parentKeyId?: string | null;
+  /** Requested reasoning effort, such as "low" or "high". */
+  effort?: string | null;
+  /** "on" or "off" when the request set it explicitly. */
+  thinking?: string | null;
+  /** Messages (or Responses input items) in the request. */
+  messages?: number | null;
 }
 
 export interface RequestRecord extends RequestMeta {
@@ -61,6 +75,14 @@ export interface RequestRecord extends RequestMeta {
   cachedTokens: number;
   tokensPerSec: number | null;
   audioSeconds: number | null;
+  parentKeyId: string | null;
+  effort: string | null;
+  thinking: string | null;
+  messages: number | null;
+  toolCalls: number;
+  /** "name:count" pairs, comma-separated, most-called first. */
+  toolNames: string | null;
+  reasoningTokens: number | null;
 }
 
 export function label(value: unknown, max = 160): string | undefined {
@@ -108,6 +130,15 @@ function absorbUsage(
       : undefined;
   const cached =
     count(details?.cached_tokens) ?? count(rawUsage?.cached_tokens);
+  const rawOutputDetails =
+    rawUsage?.completion_tokens_details ?? rawUsage?.output_tokens_details;
+  const reasoning =
+    rawOutputDetails && typeof rawOutputDetails === "object"
+      ? count((rawOutputDetails as Record<string, unknown>).reasoning_tokens)
+      : undefined;
+  if (reasoning !== undefined) {
+    usage.reasoningTokens = Math.max(usage.reasoningTokens ?? 0, reasoning);
+  }
   if (prompt !== undefined)
     usage.inputTokens = Math.max(usage.inputTokens, prompt);
   if (completion !== undefined) {
@@ -174,6 +205,42 @@ function extractAudioSeconds(
   return undefined;
 }
 
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function hasText(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0;
+}
+
+function addTool(tools: Record<string, number>, name: unknown): void {
+  const key = label(name, 64) ?? "unknown";
+  tools[key] = (tools[key] ?? 0) + 1;
+}
+
+/** "shell:3,edit:1": names by call count, capped to keep rows small. */
+export function encodeTools(tools: Record<string, number> | undefined): {
+  count: number;
+  names: string | null;
+} {
+  const entries = Object.entries(tools ?? {}).sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+  );
+  const count = entries.reduce((sum, [, n]) => sum + n, 0);
+  if (entries.length === 0) return { count, names: null };
+  const names = entries
+    .slice(0, 20)
+    .map(([name, n]) => `${name.replace(/[,:]/g, "_")}:${n}`)
+    .join(",");
+  return { count, names };
+}
+
 function finishUsage(usage: Usage): Usage {
   const sum = usage.inputTokens + usage.outputTokens;
   if (usage.totalTokens < sum) usage.totalTokens = sum;
@@ -192,6 +259,8 @@ export function extractResponseJson(
   const usage = emptyUsage();
   const timings = absorbUsage(usage, json);
   let stopReason: string | null = null;
+  const toolCalls: Record<string, number> = {};
+  let reasoned = false;
   if (Array.isArray(json.choices)) {
     for (const choice of json.choices) {
       if (!choice || typeof choice !== "object") continue;
@@ -200,7 +269,20 @@ export function extractResponseJson(
         64,
       );
       if (reason) stopReason = reason;
+      const message = record((choice as Record<string, unknown>).message);
+      if (message) {
+        for (const call of asArray(message.tool_calls)) {
+          addTool(toolCalls, record(record(call)?.function)?.name);
+        }
+        if (hasText(message.reasoning_content)) reasoned = true;
+      }
     }
+  }
+  // Responses API: output items of type function_call and reasoning.
+  for (const item of asArray(json.output)) {
+    const entry = record(item);
+    if (entry?.type === "function_call") addTool(toolCalls, entry.name);
+    if (entry?.type === "reasoning") reasoned = true;
   }
   finishUsage(usage);
   if (usage.tokensPerSec === undefined) {
@@ -219,6 +301,9 @@ export function extractResponseJson(
     model: label(json.model, 128) ?? null,
     stopReason,
     audioSeconds: extractAudioSeconds(json) ?? null,
+    toolCalls,
+    reasoningTokens: usage.reasoningTokens ?? null,
+    reasoned,
   };
 }
 
@@ -229,6 +314,9 @@ export class StreamMeter {
   stopReason?: string | null;
   ttftMs?: number;
   responseBytes = 0;
+  reasoned = false;
+  /** Streamed tool calls keyed by choice and tool index. */
+  private tools = new Map<string, string>();
   private decoder = new TextDecoder();
   private buffer = "";
   private timings?: Timings;
@@ -266,12 +354,17 @@ export class StreamMeter {
         this.usage.tokensPerSec = this.usage.outputTokens / (elapsedMs / 1000);
       }
     }
+    const toolCalls: Record<string, number> = {};
+    for (const name of this.tools.values()) addTool(toolCalls, name);
     return {
       usage: this.usage,
       model: this.model ?? null,
       stopReason: this.stopReason ?? null,
       ttftMs: this.ttftMs ?? null,
       responseBytes: this.responseBytes,
+      toolCalls,
+      reasoningTokens: this.usage.reasoningTokens ?? null,
+      reasoned: this.reasoned,
     };
   }
 
@@ -306,6 +399,17 @@ export class StreamMeter {
           choice.delta && typeof choice.delta === "object"
             ? (choice.delta as Record<string, unknown>)
             : undefined;
+        if (hasText(delta?.reasoning_content)) this.reasoned = true;
+        const choiceIndex = count(choice.index) ?? 0;
+        for (const raw of asArray(delta?.tool_calls)) {
+          const call = record(raw);
+          if (!call) continue;
+          const key = `${choiceIndex}:${count(call.index) ?? count(call.id) ?? this.tools.size}`;
+          const name = label(record(call.function)?.name, 64);
+          if (name || !this.tools.has(key)) {
+            this.tools.set(key, name ?? this.tools.get(key) ?? "unknown");
+          }
+        }
         const hasContent =
           (typeof delta?.content === "string" && delta.content.length > 0) ||
           (typeof delta?.reasoning_content === "string" &&
@@ -324,6 +428,7 @@ export function buildRecord(
   meter: MeterResult,
 ): RequestRecord {
   const usage = meter.usage ?? emptyUsage();
+  const tools = encodeTools(meter.toolCalls);
   const totalTokens =
     usage.totalTokens > 0
       ? usage.totalTokens
@@ -358,6 +463,13 @@ export function buildRecord(
     responseBytes: meta.responseBytes ?? meter.responseBytes ?? 0,
     audioSeconds: meter.audioSeconds ?? null,
     authKind: meta.authKind,
+    parentKeyId: meta.parentKeyId ?? null,
+    effort: meta.effort ?? null,
+    thinking: meta.thinking ?? (meter.reasoned ? "on" : null),
+    messages: meta.messages ?? null,
+    toolCalls: tools.count,
+    toolNames: tools.names,
+    reasoningTokens: meter.reasoningTokens ?? null,
   };
 }
 

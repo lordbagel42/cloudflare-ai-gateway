@@ -1417,3 +1417,67 @@ p {
 .link-button:hover {
   text-decoration: underline;
 }
+
+.chart-head-actions {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.split-lists {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.list-label {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-bottom: 6px;
+}
+
+.price-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.price-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+}
+
+.price-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.price-head {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.price-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11px;
+}
+
+.price-actions .muted {
+  flex: 1;
+  color: var(--text-faint);
+}
+
+@media (max-width: 640px) {
+  .split-lists {
+    grid-template-columns: 1fr;
+  }
+}

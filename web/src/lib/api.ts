@@ -66,6 +66,16 @@ export interface StatsSummary {
   peakConcurrency: number;
   uniqueModels: number;
   uniqueKeys: number;
+  maxMs: number;
+  toolCalls: number;
+  /** Requests whose response called at least one tool. */
+  toolRequests: number;
+  avgMessages: number;
+  maxMessages: number;
+  reasoningTokens: number;
+  /** Share of chat requests that reasoned (0–1). */
+  thinkingRate: number;
+  costUsd: number;
 }
 
 export interface StatsPoint {
@@ -91,6 +101,8 @@ export interface StatsPoint {
   streamed: number;
   busyMs: number;
   peakConcurrency: number;
+  toolCalls: number;
+  costUsd: number;
 }
 
 export interface StatsGroup {
@@ -108,6 +120,8 @@ export interface StatsGroup {
   avgTokensPerSec: number | null;
   busyMs: number;
   lastTs: number;
+  toolCalls: number;
+  costUsd: number;
 }
 
 /** Per-bucket values for the top keys of one dimension, plus "other". */
@@ -116,6 +130,20 @@ export interface StatsStack {
   requests: number[][];
   tokens: number[][];
   busyMs: number[][];
+  cost: number[][];
+}
+
+export interface ToolStat {
+  name: string;
+  calls: number;
+  requests: number;
+}
+
+/** USD per million tokens. */
+export interface Price {
+  input: number;
+  cached: number;
+  output: number;
 }
 
 export interface HistogramBin {
@@ -160,6 +188,15 @@ export interface StatsRecent {
   responseBytes: number;
   audioSeconds: number | null;
   authKind: string;
+  parentKeyId: string | null;
+  effort: string | null;
+  thinking: string | null;
+  messages: number | null;
+  toolCalls: number;
+  /** "name:count,..." */
+  toolNames: string | null;
+  reasoningTokens: number | null;
+  costUsd: number;
 }
 
 export interface StatsResponse {
@@ -197,6 +234,10 @@ export interface StatsResponse {
   heatmap: number[][];
   scatter: ScatterPoint[];
   recent: StatsRecent[];
+  tools: ToolStat[];
+  efforts: StatsGroup[];
+  thinking: StatsGroup[];
+  prices: Record<string, Price>;
 }
 
 export interface LogsResponse {
@@ -327,6 +368,13 @@ export function formatMs(value: number | null | undefined): string {
   }
   if (value >= 1000) return `${(value / 1000).toFixed(2)}s`;
   return `${Math.round(value)}ms`;
+}
+
+export function formatUsd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0";
+  if (value < 0.01) return `$${value.toFixed(4)}`;
+  if (value < 100) return `$${value.toFixed(2)}`;
+  return `$${Math.round(value).toLocaleString("en-US")}`;
 }
 
 export function formatBytes(value: number): string {

@@ -19,6 +19,43 @@ export interface ProxyAuth {
   tokenId: string;
   tokenName: string;
   userId: string;
+  parentId?: string | null;
+}
+
+/** What a JSON request body says about reasoning and conversation size. */
+export interface RequestFacts {
+  effort?: string | null;
+  thinking?: string | null;
+  messages?: number | null;
+}
+
+export function requestFacts(body: Record<string, unknown>): RequestFacts {
+  const reasoning =
+    body.reasoning && typeof body.reasoning === "object"
+      ? (body.reasoning as Record<string, unknown>)
+      : undefined;
+  const rawEffort = body.reasoning_effort ?? reasoning?.effort;
+  const effort =
+    typeof rawEffort === "string" && rawEffort ? rawEffort.slice(0, 32) : null;
+  const kwargs =
+    body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
+      ? (body.chat_template_kwargs as Record<string, unknown>)
+      : undefined;
+  const enable = kwargs?.enable_thinking ?? kwargs?.thinking;
+  const thinking =
+    typeof enable === "boolean"
+      ? enable
+        ? "on"
+        : "off"
+      : effort === "none"
+        ? "off"
+        : null;
+  const list = Array.isArray(body.messages)
+    ? body.messages
+    : Array.isArray(body.input)
+      ? body.input
+      : null;
+  return { effort, thinking, messages: list ? list.length : null };
 }
 
 export type InferenceKind =
@@ -121,6 +158,7 @@ interface FinalizeArgs {
   meter: MeterResult;
   authKind: string;
   record?: boolean;
+  facts?: RequestFacts;
 }
 
 type BaseFinalizeArgs = Omit<
@@ -135,6 +173,10 @@ function finalizeRequest(args: FinalizeArgs): void {
       keyId: args.auth?.tokenId ?? null,
       keyName: args.auth?.tokenName ?? null,
       userId: args.auth?.userId ?? null,
+      parentKeyId: args.auth?.parentId ?? null,
+      effort: args.facts?.effort ?? null,
+      thinking: args.facts?.thinking ?? null,
+      messages: args.facts?.messages ?? null,
       upstream: args.upstream.name,
       method: args.request.method,
       path: args.gatewayPath,
@@ -365,6 +407,7 @@ export async function proxyJsonInference(
     requestBytes,
     startedAt,
     authKind: "api_key",
+    facts: requestFacts(body),
   };
   let response: Response;
   try {
