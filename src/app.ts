@@ -49,6 +49,7 @@ import {
 import { scalarHtml } from "./docs";
 import type { Env } from "./env";
 import { defaultUpstream } from "./env";
+import { parseSample } from "./hosts";
 import { HttpError, jsonResponse, readJsonObject, stringField } from "./http";
 import { handleMcp } from "./mcp";
 import { openApiSpec } from "./openapi";
@@ -75,6 +76,7 @@ import {
   modelVisible,
   parseScope,
   periodStart,
+  reportingHost,
 } from "./scope";
 import { spansFromOtlp, traceOf } from "./trace";
 import {
@@ -902,6 +904,42 @@ add("get", "/api/upstreams", async ({ request }) => {
   const env = appEnv(request);
   await requireObserver(env, request);
   return jsonResponse(await getUpstreamsStatus(env));
+});
+// System metrics: `gw agent` on each model host pushes a sample about every
+// 30 seconds with a key whose scope names that host.
+add("post", "/api/hosts", async ({ request }) => {
+  const env = appEnv(request);
+  const auth = await getApiKeyAuth(env, request);
+  if (!auth) {
+    throw new HttpError(401, "Invalid or missing API key", {
+      code: "invalid_api_key",
+    });
+  }
+  const host = reportingHost(auth.scopes);
+  if (!host) {
+    throw new HttpError(
+      403,
+      "This API key cannot report host metrics; set scope.host on it",
+      { code: "host_not_allowed" },
+    );
+  }
+  assertIpAllowed(auth.scopes, request);
+  const sample = parseSample(host, await readJsonObject(request));
+  const stored = await env.STATS.get(
+    env.STATS.idFromName("global"),
+  ).ingestHostSample(sample);
+  return jsonResponse({ host, stored });
+});
+add("get", "/api/hosts", async ({ request }) => {
+  const env = appEnv(request);
+  await requireObserver(env, request);
+  const params = new URL(request.url).searchParams;
+  return jsonResponse(
+    await env.STATS.get(env.STATS.idFromName("global")).hosts({
+      range: params.get("range") || undefined,
+      host: params.get("host") || undefined,
+    }),
+  );
 });
 add("get", "/api/live", async ({ request }) => {
   const env = appEnv(request);

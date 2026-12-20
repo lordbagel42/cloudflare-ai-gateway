@@ -119,6 +119,18 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "get_host_metrics",
+    description:
+      "System metrics per model machine from gw agent: CPU, RAM, swap, each GPU's utilization, VRAM, temperature, power, disk, network, and the biggest processes, now and as a time series (averages and peaks). Use it to check for VRAM exhaustion, thermal throttling, or swapping around a slow or failed request.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        host: { type: "string", description: "Only this host, e.g. legion" },
+        range: { type: "string", enum: ["1h", "24h", "7d", "30d"] },
+      },
+    },
+  },
+  {
     name: "get_audio",
     description:
       "Audio stored with a request. Returns the audio itself when under 500 KB, otherwise its download path.",
@@ -181,6 +193,8 @@ function toolPath(name: string, args: Args): string {
       return `/api/stats${query(args, ["range", "model"])}`;
     case "get_live_metrics":
       return "/api/live";
+    case "get_host_metrics":
+      return `/api/hosts${query(args, ["host", "range"])}`;
     case "get_audio":
       return `/api/logs/${segment(args, "id")}/audio/${segment(args, "part")}`;
     default:

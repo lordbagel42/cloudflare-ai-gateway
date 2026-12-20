@@ -8,6 +8,14 @@ import {
 } from "./db";
 import type { Env } from "./env";
 import {
+  collectHosts,
+  HOST_RETENTION_MS,
+  HOSTS_SCHEMA,
+  type HostSample,
+  insertSample,
+  MIN_SAMPLE_GAP_MS,
+} from "./hosts";
+import {
   collectPayload,
   collectRun,
   collectRuns,
@@ -85,10 +93,13 @@ export class StatsStore extends DurableObject<Env> {
   private priceCache: Record<string, Price> | null = null;
   private inserts = 0;
   private rateWindows = new Map<string, number[]>();
+  private hostLast = new Map<string, number>();
+  private lastHostPrune = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(SCHEMA);
+    ctx.storage.sql.exec(HOSTS_SCHEMA);
     migrate(this.exec);
   }
 
@@ -313,6 +324,26 @@ export class StatsStore extends DurableObject<Env> {
 
   trace(id: string) {
     return collectTrace(this.exec, id);
+  }
+
+  /** One `gw agent` report; false when it came too soon after the last. */
+  ingestHostSample(sample: HostSample): boolean {
+    const last = this.hostLast.get(sample.host) ?? 0;
+    if (sample.ts - last < MIN_SAMPLE_GAP_MS) return false;
+    this.hostLast.set(sample.host, sample.ts);
+    insertSample(this.exec, sample);
+    if (sample.ts - this.lastHostPrune > 86_400_000) {
+      this.lastHostPrune = sample.ts;
+      this.exec(
+        "DELETE FROM host_samples WHERE ts < ?",
+        sample.ts - HOST_RETENTION_MS,
+      );
+    }
+    return true;
+  }
+
+  hosts(options: { range?: string; host?: string } = {}) {
+    return collectHosts(this.exec, options);
   }
 
   /** Spans a client sent over OTLP. */

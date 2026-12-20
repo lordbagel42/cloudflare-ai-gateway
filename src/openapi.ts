@@ -231,6 +231,12 @@ export const openApiSpec = {
             items: { type: "string" },
             description: "Client IPs or IPv4 CIDR ranges",
           },
+          host: {
+            type: "string",
+            pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$",
+            description:
+              "Lets this key report system metrics (gw agent) as this host with POST /api/hosts.",
+          },
           observability: {
             type: "boolean",
             description:
@@ -1705,12 +1711,103 @@ export const openApiSpec = {
         summary:
           "MCP server (Streamable HTTP, JSON responses) for debugging agents",
         description:
-          "Tools: search_logs, get_request, list_runs, get_run, list_traces, get_trace, get_stats, get_live_metrics, get_audio. Needs a key with scope.observability.",
+          "Tools: search_logs, get_request, list_runs, get_run, list_traces, get_trace, get_stats, get_live_metrics, get_host_metrics, get_audio. Needs a key with scope.observability.",
         security: inferenceSecurity,
         requestBody: jsonBody({ type: "object", additionalProperties: true }),
         responses: {
           "200": jsonResponse("JSON-RPC response", { type: "object" }),
           "202": { description: "Notification accepted" },
+          "401": errorResponse,
+          "403": errorResponse,
+        },
+      },
+    },
+    "/api/hosts": {
+      get: {
+        tags: ["Observability"],
+        summary:
+          "System metrics per host: latest sample and averaged/peak series",
+        security: observerSecurity,
+        parameters: [
+          {
+            name: "range",
+            in: "query",
+            schema: {
+              type: "string",
+              enum: ["1h", "24h", "7d", "30d"],
+              default: "1h",
+            },
+          },
+          { name: "host", in: "query", schema: { type: "string" } },
+        ],
+        responses: {
+          "200": jsonResponse("Hosts", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+          "403": errorResponse,
+        },
+      },
+      post: {
+        tags: ["Observability"],
+        summary: "Report one system metrics sample (gw agent)",
+        description:
+          "Needs a key whose scope.host names the reporting machine. Samples closer than 10 seconds apart are dropped (stored: false). Kept 30 days.",
+        security: inferenceSecurity,
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            cpu: { type: "number", description: "0–1" },
+            load1: { type: "number" },
+            cores: { type: "integer" },
+            cpuTemp: { type: "number", description: "°C" },
+            memUsed: { type: "number" },
+            memTotal: { type: "number" },
+            swapUsed: { type: "number" },
+            swapTotal: { type: "number" },
+            diskUsed: { type: "number" },
+            diskTotal: { type: "number" },
+            netRx: { type: "number", description: "bytes/s" },
+            netTx: { type: "number", description: "bytes/s" },
+            uptime: { type: "number" },
+            os: { type: "string" },
+            gpus: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  name: { type: "string" },
+                  util: { type: "number" },
+                  vramUsed: { type: "number" },
+                  vramTotal: { type: "number" },
+                  temp: { type: "number" },
+                  power: { type: "number" },
+                  powerLimit: { type: "number" },
+                  fan: { type: "number" },
+                },
+              },
+            },
+            procs: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  name: { type: "string" },
+                  rss: { type: "number" },
+                },
+              },
+            },
+          },
+        }),
+        responses: {
+          "200": jsonResponse("Accepted", {
+            type: "object",
+            properties: {
+              host: { type: "string" },
+              stored: { type: "boolean" },
+            },
+          }),
           "401": errorResponse,
           "403": errorResponse,
         },

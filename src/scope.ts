@@ -1,3 +1,4 @@
+import { HOST_NAME } from "./hosts";
 import { HttpError } from "./http";
 import { modelMatches } from "./upstreams";
 
@@ -42,6 +43,10 @@ export interface TokenScope {
    * stats (the gw CLI and the MCP server). Off unless set.
    */
   observability?: boolean;
+  /**
+   * A grant: lets the key report system metrics (gw agent) as this host.
+   */
+  host?: string;
 }
 
 /** A scope plus the token that owns it, so budgets count the right traffic. */
@@ -138,6 +143,14 @@ export function parseScope(input: unknown): TokenScope | null {
     }
     if (raw.observability) scope.observability = true;
   }
+  if (raw.host != null && raw.host !== "") {
+    if (typeof raw.host !== "string" || !HOST_NAME.test(raw.host)) {
+      invalid(
+        "scope.host must be a host name of letters, digits, dots, dashes, or underscores",
+      );
+    }
+    scope.host = raw.host;
+  }
   return Object.keys(scope).length > 0 ? scope : null;
 }
 
@@ -151,6 +164,16 @@ export function canObserve(scopes: OwnedScope[]): boolean {
     scopes.length > 0 &&
     scopes.every(({ scope }) => scope.observability === true)
   );
+}
+
+/**
+ * The host this key may report metrics for. Every scope in a short-lived
+ * token's chain must name the same host.
+ */
+export function reportingHost(scopes: OwnedScope[]): string | null {
+  const host = scopes[0]?.scope.host;
+  if (!host) return null;
+  return scopes.every(({ scope }) => scope.host === host) ? host : null;
 }
 
 export function decodeScope(raw: string | null | undefined): TokenScope | null {
