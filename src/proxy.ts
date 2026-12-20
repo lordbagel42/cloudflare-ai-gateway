@@ -2,12 +2,14 @@ import {
   buildRecord,
   extractResponseJson,
   type MeterResult,
+  type RunInfo,
   recordRequest,
   StreamMeter,
 } from "./analytics";
 import { clientLabel, randomId } from "./crypto";
 import type { Env, UpstreamConfig } from "./env";
 import { HttpError, jsonResponse } from "./http";
+import { identifyRun } from "./runs";
 import {
   assertScopes,
   clampOutput,
@@ -124,6 +126,73 @@ const EMPTY_METER: MeterResult = {
   usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0 },
 };
 
+/**
+ * Captured bodies are cut at this many characters so a record stays well
+ * under the Durable Object RPC limit.
+ */
+const MAX_CAPTURE_CHARS = 3_000_000;
+/** Credentials are the only request headers left out of captures. */
+const SECRET_HEADER = /authorization|cookie|api-key|secret|token|jwt|password/i;
+
+interface RequestCapture {
+  requestHeaders: string;
+  requestBody: string | null;
+  truncated: boolean;
+}
+
+function captureRequest(request: Request, body: string | null): RequestCapture {
+  const headers: Record<string, string> = {};
+  request.headers.forEach((value, name) => {
+    if (!SECRET_HEADER.test(name)) headers[name] = value;
+  });
+  const truncated = body !== null && body.length > MAX_CAPTURE_CHARS;
+  return {
+    requestHeaders: JSON.stringify(headers),
+    requestBody: truncated ? (body?.slice(0, MAX_CAPTURE_CHARS) ?? null) : body,
+    truncated,
+  };
+}
+
+function isTextual(contentType: string): boolean {
+  return /json|text|xml|event-stream|x-www-form-urlencoded/i.test(contentType);
+}
+
+/**
+ * Decodes a textual body; binary bodies are described, not stored. Decodes
+ * at most enough bytes for MAX_CAPTURE_CHARS so huge bodies stay cheap.
+ */
+function bodyText(bytes: ArrayBuffer, contentType: string): string | null {
+  if (bytes.byteLength === 0) return null;
+  if (isTextual(contentType) || contentType === "") {
+    const limit = Math.min(bytes.byteLength, MAX_CAPTURE_CHARS * 3);
+    const text = new TextDecoder()
+      .decode(new Uint8Array(bytes, 0, limit))
+      .slice(0, MAX_CAPTURE_CHARS + 1);
+    // Fall back to a description when an untyped body is not UTF-8 text.
+    if (contentType !== "" || !text.includes("\uFFFD")) return text;
+  }
+  return `[binary ${bytes.byteLength} bytes${contentType ? `, ${contentType}` : ""}]`;
+}
+
+/** Text fields verbatim and a description of each uploaded file. */
+function describeForm(form: FormData): string {
+  const fields: Record<string, string> = {};
+  const files: Array<{
+    field: string;
+    name: string;
+    type: string;
+    size: number;
+  }> = [];
+  form.forEach((value, field) => {
+    if (typeof value === "string") fields[field] = value;
+    else {
+      const file = value as File;
+      files.push({ field, name: file.name, type: file.type, size: file.size });
+    }
+  });
+  return JSON.stringify({ fields, files });
+}
+
 function gatewayHeaders(
   request: Request,
   upstream: UpstreamConfig,
@@ -209,11 +278,20 @@ interface FinalizeArgs {
   authKind: string;
   record?: boolean;
   facts?: RequestFacts;
+  run?: RunInfo | null;
+  capture?: RequestCapture;
+  responseBody?: string | null;
+  responseTruncated?: boolean;
 }
 
 type BaseFinalizeArgs = Omit<
   FinalizeArgs,
-  "status" | "errorType" | "responseBytes" | "meter"
+  | "status"
+  | "errorType"
+  | "responseBytes"
+  | "meter"
+  | "responseBody"
+  | "responseTruncated"
 >;
 
 function finalizeRequest(args: FinalizeArgs): void {
@@ -240,6 +318,13 @@ function finalizeRequest(args: FinalizeArgs): void {
       requestBytes: args.requestBytes,
       responseBytes: args.responseBytes,
       authKind: args.authKind,
+      run: args.run ?? null,
+      capture: {
+        requestHeaders: args.capture?.requestHeaders ?? null,
+        requestBody: args.capture?.requestBody ?? null,
+        responseBody: args.responseBody ?? null,
+        truncated: Boolean(args.capture?.truncated || args.responseTruncated),
+      },
     },
     args.meter,
   );
@@ -256,6 +341,7 @@ function upstreamFailure(base: BaseFinalizeArgs, error: unknown): Response {
       errorType: status === 504 ? "upstream_timeout" : "upstream_unavailable",
       responseBytes: 0,
       meter: EMPTY_METER,
+      responseBody: `[gateway] ${message}`,
     });
   }
   console.error(
@@ -303,6 +389,9 @@ async function relayResponse(
     const meter = new StreamMeter();
     const reader = response.body.getReader();
     const startedAt = base.startedAt;
+    const captureDecoder = new TextDecoder();
+    let captured = "";
+    let captureTruncated = false;
     let finalized = false;
     const finalize = (errorType: string | null) => {
       if (finalized) return;
@@ -311,6 +400,7 @@ async function relayResponse(
         Math.round(performance.now() - startedAt),
       );
       if (options.record) {
+        if (!captureTruncated) captured += captureDecoder.decode();
         finalizeRequest({
           ...base,
           status: response.status,
@@ -319,6 +409,8 @@ async function relayResponse(
             (response.status >= 400 ? `http_${response.status}` : null),
           responseBytes: meter.responseBytes,
           meter: { ...meterResult, usage: meter.usage },
+          responseBody: captured || null,
+          responseTruncated: captureTruncated,
         });
       }
     };
@@ -333,6 +425,13 @@ async function relayResponse(
           }
           if (value) {
             meter.push(value, Math.round(performance.now() - startedAt));
+            if (options.record && !captureTruncated) {
+              captured += captureDecoder.decode(value, { stream: true });
+              if (captured.length > MAX_CAPTURE_CHARS) {
+                captured = captured.slice(0, MAX_CAPTURE_CHARS);
+                captureTruncated = true;
+              }
+            }
             controller.enqueue(value);
           }
         } catch (error) {
@@ -389,12 +488,15 @@ async function relayResponse(
     }
   }
   if (options.record) {
+    const text = bodyText(body, contentType);
     finalizeRequest({
       ...base,
       status: response.status,
       errorType,
       responseBytes,
       meter,
+      responseBody: text?.slice(0, MAX_CAPTURE_CHARS) ?? null,
+      responseTruncated: (text?.length ?? 0) > MAX_CAPTURE_CHARS,
     });
   }
   return new Response(body, { status: response.status, headers });
@@ -458,6 +560,10 @@ export async function proxyJsonInference(
   const requestBytes = new TextEncoder().encode(forwarded).byteLength;
   const headers = gatewayHeaders(request, upstream, requestId);
   headers.set("content-type", "application/json");
+  const run =
+    kind === "chat" || kind === "responses"
+      ? await identifyRun(request, body, auth.tokenId)
+      : null;
   const base: BaseFinalizeArgs = {
     env: ctx.env,
     waitUntil: ctx.waitUntil,
@@ -473,6 +579,8 @@ export async function proxyJsonInference(
     startedAt,
     authKind: "api_key",
     facts: requestFacts(body),
+    run,
+    capture: captureRequest(request, forwarded),
   };
   let response: Response;
   try {
@@ -512,6 +620,7 @@ export async function proxyMultipartAudio(
     });
   }
   let model: string | null = null;
+  let requestBody = bodyText(raw, contentType);
   if (contentType.toLowerCase().includes("multipart/form-data")) {
     try {
       const form = await new Response(raw, {
@@ -519,6 +628,7 @@ export async function proxyMultipartAudio(
       }).formData();
       const value = form.get("model");
       if (typeof value === "string" && value) model = value;
+      requestBody = describeForm(form);
     } catch {
       throw new HttpError(400, "Invalid multipart form body");
     }
@@ -559,6 +669,7 @@ export async function proxyMultipartAudio(
     requestBytes: raw.byteLength,
     startedAt,
     authKind: "api_key",
+    capture: captureRequest(request, requestBody),
   };
   let response: Response;
   try {
@@ -638,6 +749,10 @@ export async function proxyNative(
     startedAt,
     authKind: options.authKind ?? (auth ? "api_key" : "none"),
     record: options.record !== false,
+    capture: captureRequest(
+      request,
+      body ? bodyText(body, request.headers.get("content-type") ?? "") : null,
+    ),
   };
   let response: Response;
   try {
@@ -688,6 +803,8 @@ export async function proxyModels(
     startedAt,
     meter: EMPTY_METER,
     authKind: "api_key",
+    capture: captureRequest(request, null),
+    responseBody: serialized,
   });
   return new Response(serialized, {
     status: 200,

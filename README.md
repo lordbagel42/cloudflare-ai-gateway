@@ -56,10 +56,14 @@ OpenAPI docs, SQLite Durable Objects, and Workers Analytics Engine.
   further tokens and are capped by `MAX_SHORT_LIVED_TTL_SECONDS` (default 86400).
   A token minted by another token never outlives it and stops working as soon
   as that parent is revoked, expires, or is deleted.
-- **Analytics**: per-request metadata in a SQLite Durable Object and Workers
-  Analytics Engine (status, latency, TTFT, tokens, tokens/sec, cached tokens,
-  audio seconds, upstream, model, token, endpoint, errors). Prompt and
-  completion content are never stored or logged.
+- **Analytics and capture**: every request's metadata (status, latency, TTFT,
+  tokens, tokens/sec, cached tokens, audio seconds, upstream, model, token,
+  endpoint, errors) plus its full request headers (minus credentials),
+  request body, and response body, in a SQLite Durable Object. Workers
+  Analytics Engine and console logs get metadata only.
+- **Agent Runs**: chat and Responses requests are grouped into agent sessions
+  with every step's new messages, reasoning, output, tool calls with arguments
+  and results, timing, and tokens. See [Agent Runs](#agent-runs).
 - **Scalar API reference**: `/docs` with the OpenAPI 3.1 spec at
   `/openapi.json`.
 - **Speed**: Elysia 2 routes are AOT-compiled at build time with the
@@ -340,23 +344,54 @@ curl https://ai.raygen.dev/api/tokens/short-lived \
 health check (`?upstream=<name>` selects another upstream). Every other
 inference and native route requires an API token.
 
-## Analytics and privacy
+## Analytics and capture
 
-Each proxied request records metadata only: request id, token id/name, upstream,
+Each proxied request records its metadata: request id, token id/name, upstream,
 method, path, endpoint kind, model, client label, stream flag, status, error
 type, stop reason, latency, TTFT, input/output/total/cached tokens, tokens/sec,
-request/response bytes, audio seconds, and auth kind. Prompt and completion text
-are never stored or logged.
+request/response bytes, audio seconds, auth kind, tool calls, and agent run.
+It also captures the request headers (without `authorization`, `cookie`,
+`x-api-key`, `proxy-authorization`, or `x-setup-token`), the request body, and
+the response body (the raw SSE stream for streamed responses). Audio uploads
+keep their form fields and a description of each file; binary bodies are
+described, not stored. Each captured body is cut at 3M characters.
 
 Records go to:
 
-- `StatsStore` Durable Object (SQLite) backing `/api/stats` and the dashboard
-  (180-day retention, 15-second aggregate cache).
+- `StatsStore` Durable Object (SQLite) backing `/api/stats`, `/api/logs`,
+  `/api/runs`, and the dashboard (180-day retention for metadata and captured
+  bodies, 15-second aggregate cache). `GET /api/logs/{requestId}` returns one
+  request's captured headers and bodies.
 - Workers Analytics Engine dataset `ai_gateway_requests` (index: token id;
   blobs: token name, upstream, method, path, endpoint kind, model, client,
   error, auth kind; doubles: status, ms, ttft, input/output/total tokens,
   tokens/sec, request/response bytes, audio seconds).
 - Structured JSON console logs (`event: "request"`).
+
+## Agent Runs
+
+The Agent Runs tab works like Vercel's Agent Runs: a run is one agent session,
+listed with its trigger message, client, token, steps, turns, tool calls,
+tokens, and duration. A run's page shows a timeline of its model calls and the
+tool and client time between them, the system prompt, the tools offered, and
+each step's new input, reasoning, reply, and tool calls with their arguments
+and results. Subagent sessions link to their parent.
+
+Chat and Responses requests join a run by the first session ID found:
+
+1. `x-agent-run-id` (set it yourself; `x-agent-run-name` names the run and
+   `x-agent-run-parent-id` links a subagent)
+2. Claude Code's `x-claude-code-session-id` (subagents add
+   `x-claude-code-agent-id`)
+3. OpenCode's `x-opencode-session-id`, Codex's `thread-id` or `session-id`,
+   pi's `session_id`, or a generic `x-session-id` / `x-session-affinity`
+4. the request body's `prompt_cache_key`
+
+Requests with none of these group by a hash of their system prompt and first
+user message. Such a run continues while the conversation keeps growing and
+has not been idle for 30 minutes, so rerunning the same prompt starts a new
+run. `GET /api/runs` lists runs and `GET /api/runs/{runId}` returns one run's
+transcript.
 
 ## Repository layout
 
@@ -366,7 +401,8 @@ src/
   app.ts          Elysia 2 route definitions (built with AOT plugin)
   auth.ts         password, sessions, tokens, rate limiting
   passkeys.ts     WebAuthn registration and authentication
-  proxy.ts        OpenAI/native/audio forwarding and stream metering
+  proxy.ts        OpenAI/native/audio forwarding, stream metering, capture
+  runs.ts         agent run grouping, run list, and transcript rebuild
   upstreams.ts    VPC fetch, model discovery/routing, health probes
   analytics.ts    usage/TTFT/audio extraction and record writing
   stats.ts        analytics aggregation and SQL helpers

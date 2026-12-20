@@ -9,6 +9,7 @@ import {
   formatNumber,
   formatRelative,
   type LogsResponse,
+  type PayloadResponse,
   type StatsRecent,
   formatUsd,
 } from "#lib/api";
@@ -89,6 +90,27 @@ onDestroy(() => {
   clearTimeout(searchTimer);
 });
 
+let payload = $state<PayloadResponse | null>(null);
+$effect(() => {
+  const id = selectedId;
+  payload = null;
+  if (!id) return;
+  api<PayloadResponse>(`/api/logs/${encodeURIComponent(id)}`)
+    .then((result) => {
+      if (selectedId === id) payload = result;
+    })
+    .catch(() => {});
+});
+
+function pretty(text: string | null): string {
+  if (!text) return "";
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
+}
+
 const rows = $derived(data?.rows ?? []);
 const selected = $derived(rows.find((row) => row.requestId === selectedId) ?? null);
 const active = $derived(FILTERS.filter((name) => filters[name]).length);
@@ -148,7 +170,7 @@ async function copy(text: string) {
   <div class="page-header">
     <div>
       <h1 class="page-title">Logs</h1>
-      <p class="page-subtitle">Every request through the gateway. Metadata only; prompts and completions are never stored.</p>
+      <p class="page-subtitle">Every request through the gateway, with its full request and response.</p>
     </div>
     <div class="header-actions">
       <RangePicker value={timeRange.value} onchange={(r) => { setRange(r); void load(); }} />
@@ -329,9 +351,40 @@ async function copy(text: string) {
             {#if selected.audioSeconds}<dt>Audio</dt><dd>{selected.audioSeconds.toFixed(2)}s</dd>{/if}
             <dt>Request size</dt><dd>{formatBytes(selected.requestBytes)}</dd>
             <dt>Response size</dt><dd>{formatBytes(selected.responseBytes)}</dd>
+            {#if selected.runId}<dt>Agent run</dt><dd><a class="link" href="/runs?id={selected.runId}">{selected.runId}</a></dd>{/if}
           </dl>
+
+          {#if payload}
+            {#each [{ label: "Request headers", text: payload.requestHeaders ? JSON.stringify(payload.requestHeaders, null, 2) : null }, { label: "Request body", text: pretty(payload.requestBody) }, { label: "Response body", text: pretty(payload.responseBody) }] as part}
+              {#if part.text}
+                <details class="captured" open={part.label !== "Request headers"}>
+                  <summary>{part.label} <span class="faint">{formatNumber(part.text.length)} chars</span></summary>
+                  <pre>{part.text}</pre>
+                </details>
+              {/if}
+            {/each}
+            {#if selected.truncated}<div class="faint" style="font-size:11.5px;margin-top:8px">Captured body was cut at 3M characters.</div>{/if}
+          {/if}
         </aside>
       {/if}
     </div>
   {/if}
 </div>
+
+<style>
+  .captured { margin-top: 12px; }
+  .captured summary { cursor: pointer; font-size: 12px; color: var(--text-muted); }
+  .captured pre {
+    margin: 6px 0 0;
+    max-height: 320px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+</style>

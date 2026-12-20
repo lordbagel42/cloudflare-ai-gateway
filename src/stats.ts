@@ -200,6 +200,10 @@ export interface StatsRecent {
   reasoningTokens: number | null;
   /** Cost equivalent at the configured per-model prices. */
   costUsd: number;
+  runId: string | null;
+  turn: number | null;
+  /** A captured body was cut short. */
+  truncated: boolean;
 }
 
 export interface StatsResponse {
@@ -334,7 +338,16 @@ CREATE TABLE IF NOT EXISTS prices (
   input REAL NOT NULL,
   cached REAL NOT NULL,
   output REAL NOT NULL
-);`;
+);
+CREATE TABLE IF NOT EXISTS payloads (
+  request_id TEXT NOT NULL,
+  part TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (request_id, part, seq)
+);
+CREATE INDEX IF NOT EXISTS payloads_ts ON payloads (ts);`;
 
 /** Columns added after the first release, applied to existing tables. */
 const ADDED_COLUMNS: Array<[string, string]> = [
@@ -345,6 +358,14 @@ const ADDED_COLUMNS: Array<[string, string]> = [
   ["tool_calls", "INTEGER NOT NULL DEFAULT 0"],
   ["tool_names", "TEXT"],
   ["reasoning_tokens", "INTEGER"],
+  ["run_id", "TEXT"],
+  ["run_key", "TEXT"],
+  ["session", "TEXT"],
+  ["parent_session", "TEXT"],
+  ["run_name", "TEXT"],
+  ["title", "TEXT"],
+  ["turn", "INTEGER"],
+  ["truncated", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 export function migrate(exec: SqlExec): void {
@@ -356,7 +377,7 @@ export function migrate(exec: SqlExec): void {
       exec(`ALTER TABLE requests ADD COLUMN ${name} ${type}`);
   }
   exec(
-    "CREATE INDEX IF NOT EXISTS requests_parent ON requests (parent_key_id, ts DESC)",
+    "CREATE INDEX IF NOT EXISTS requests_parent ON requests (parent_key_id, ts DESC); CREATE INDEX IF NOT EXISTS requests_run ON requests (run_id, ts); CREATE INDEX IF NOT EXISTS requests_run_key ON requests (run_key, ts DESC)",
   );
 }
 
@@ -387,13 +408,84 @@ export function rowCost(
   );
 }
 
+/** A run with no session ID ends after this long without a request. */
+export const RUN_IDLE_MS = 30 * 60_000;
+/** SQLite Durable Object values are capped at 2 MB; UTF-8 is at most 3 bytes a char. */
+const PAYLOAD_CHUNK_CHARS = 600_000;
+
 export type SqlValue = string | number | null;
 export type SqlExec = (
   sql: string,
   ...bindings: SqlValue[]
 ) => Record<string, unknown>[];
 
+/**
+ * Picks the run a request belongs to. A client session ID always continues
+ * its run. A conversation hash continues the run only while the conversation
+ * keeps growing and has not been idle for RUN_IDLE_MS, so rerunning the same
+ * prompt starts a new run. A step whose record arrives late (it started
+ * before the latest one) still joins the run.
+ */
+function assignRun(exec: SqlExec, record: RequestRecord): string | null {
+  const run = record.run;
+  if (!run) return null;
+  const [last] = exec(
+    "SELECT run_id, ts, ms, messages FROM requests WHERE run_key = ? ORDER BY ts DESC, id DESC LIMIT 1",
+    run.key,
+  );
+  if (last?.run_id) {
+    const startedBeforeLast =
+      record.ts - record.ms < num(last.ts) - num(last.ms);
+    const continues =
+      run.session !== null ||
+      (record.ts - num(last.ts) < RUN_IDLE_MS &&
+        ((record.messages ?? 0) > num(last.messages) || startedBeforeLast));
+    if (continues) return String(last.run_id);
+  }
+  return `run_${record.requestId.replace(/^req_/, "")}`;
+}
+
+function insertPayload(
+  exec: SqlExec,
+  record: RequestRecord,
+  part: string,
+  data: string | null | undefined,
+): void {
+  if (!data) return;
+  let start = 0;
+  for (let seq = 0; start < data.length; seq++) {
+    let end = Math.min(data.length, start + PAYLOAD_CHUNK_CHARS);
+    // Keep surrogate pairs (emoji) whole across chunks.
+    const code = data.charCodeAt(end - 1);
+    if (end < data.length && code >= 0xd800 && code <= 0xdbff) end -= 1;
+    exec(
+      "INSERT OR REPLACE INTO payloads (request_id, part, seq, ts, data) VALUES (?, ?, ?, ?, ?)",
+      record.requestId,
+      part,
+      seq,
+      record.ts,
+      data.slice(start, end),
+    );
+    start = end;
+  }
+}
+
+/** Reads one captured part back, joining its chunks. */
+export function readPayload(
+  exec: SqlExec,
+  requestId: string,
+  part: string,
+): string | null {
+  const rows = exec(
+    "SELECT data FROM payloads WHERE request_id = ? AND part = ? ORDER BY seq",
+    requestId,
+    part,
+  );
+  return rows.length ? rows.map((row) => String(row.data)).join("") : null;
+}
+
 export function insertRecord(exec: SqlExec, record: RequestRecord): void {
+  const runId = assignRun(exec, record);
   exec(
     `INSERT INTO requests (
       ts, request_id, key_id, key_name, user_id, upstream, method, path,
@@ -401,8 +493,9 @@ export function insertRecord(exec: SqlExec, record: RequestRecord): void {
       ms, ttft_ms, input_tokens, output_tokens, total_tokens, cached_tokens,
       tokens_per_sec, request_bytes, response_bytes, audio_seconds, auth_kind,
       parent_key_id, effort, thinking, messages, tool_calls, tool_names,
-      reasoning_tokens
-    ) VALUES (${new Array(33).fill("?").join(", ")})`,
+      reasoning_tokens, run_id, run_key, session, parent_session, run_name,
+      title, turn, truncated
+    ) VALUES (${new Array(41).fill("?").join(", ")})`,
     record.ts,
     record.requestId,
     record.keyId,
@@ -436,10 +529,26 @@ export function insertRecord(exec: SqlExec, record: RequestRecord): void {
     record.toolCalls ?? 0,
     record.toolNames ?? null,
     record.reasoningTokens ?? null,
+    runId,
+    record.run?.key ?? null,
+    record.run?.session ?? null,
+    record.run?.parentSession ?? null,
+    record.run?.name ?? null,
+    record.run?.title ?? null,
+    record.run?.turn ?? null,
+    record.capture?.truncated ? 1 : 0,
   );
+  insertPayload(
+    exec,
+    record,
+    "request_headers",
+    record.capture?.requestHeaders,
+  );
+  insertPayload(exec, record, "request", record.capture?.requestBody);
+  insertPayload(exec, record, "response", record.capture?.responseBody);
 }
 
-function num(value: unknown): number {
+export function num(value: unknown): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
 }
@@ -450,7 +559,7 @@ function optNum(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function rowToRecent(row: Record<string, unknown>): StatsRecent {
+export function rowToRecent(row: Record<string, unknown>): StatsRecent {
   return {
     ts: num(row.ts),
     requestId: String(row.request_id ?? ""),
@@ -485,6 +594,9 @@ function rowToRecent(row: Record<string, unknown>): StatsRecent {
     toolNames: row.tool_names == null ? null : String(row.tool_names),
     reasoningTokens: optNum(row.reasoning_tokens),
     costUsd: 0,
+    runId: row.run_id ? String(row.run_id) : null,
+    turn: optNum(row.turn),
+    truncated: num(row.truncated) === 1,
   };
 }
 

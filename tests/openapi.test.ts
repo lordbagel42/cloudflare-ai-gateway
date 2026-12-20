@@ -20,6 +20,8 @@ describe("OpenAPI spec", () => {
       "/api/tokens/short-lived",
       "/api/auth/passkeys/login/options",
       "/api/stats",
+      "/api/runs",
+      "/api/runs/{runId}",
       "/api/upstreams",
     ]) {
       expect(paths).toContain(path);

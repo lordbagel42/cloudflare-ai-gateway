@@ -215,6 +215,104 @@ export interface StatsRecent {
   toolNames: string | null;
   reasoningTokens: number | null;
   costUsd: number;
+  runId: string | null;
+  turn: number | null;
+  truncated: boolean;
+}
+
+/** Everything the gateway captured for one request. */
+export interface PayloadResponse {
+  request: StatsRecent;
+  requestHeaders: Record<string, string> | null;
+  requestBody: string | null;
+  responseBody: string | null;
+}
+
+export interface RunRow {
+  runId: string;
+  name: string | null;
+  title: string | null;
+  session: string | null;
+  parentSession: string | null;
+  keyName: string | null;
+  client: string | null;
+  models: string[];
+  startedAt: number;
+  lastAt: number;
+  durationMs: number;
+  modelMs: number;
+  steps: number;
+  turns: number;
+  toolCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  errors: number;
+  status: "active" | "idle";
+}
+
+export interface RunsResponse {
+  range: string;
+  since: number;
+  until: number;
+  bucketMs: number;
+  summary: {
+    runs: number;
+    active: number;
+    steps: number;
+    toolCalls: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    errors: number;
+    avgSteps: number;
+    avgDurationMs: number;
+  };
+  series: Array<{
+    t: number;
+    runs: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+  }>;
+  clients: { keys: string[]; runs: number[][] };
+  facets: { keys: string[] };
+  runs: RunRow[];
+}
+
+export interface RunToolCall {
+  id: string | null;
+  name: string;
+  arguments: string;
+  result: string | null;
+}
+
+export interface RunMessage {
+  role: string;
+  content: string;
+  reasoning?: string;
+  toolCallId?: string;
+  toolCalls?: RunToolCall[];
+}
+
+export interface RunStep extends StatsRecent {
+  input: RunMessage[];
+  output: {
+    content: string;
+    reasoning: string;
+    toolCalls: RunToolCall[];
+  } | null;
+  rawResponse: string | null;
+}
+
+export interface RunDetail {
+  run: RunRow;
+  parentRunId: string | null;
+  children: RunRow[];
+  system: string | null;
+  tools: Array<{ name: string; description: string | null }>;
+  params: Record<string, unknown>;
+  steps: RunStep[];
 }
 
 export interface StatsResponse {

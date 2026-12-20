@@ -8,6 +8,12 @@ import {
 } from "./db";
 import type { Env } from "./env";
 import {
+  collectPayload,
+  collectRun,
+  collectRuns,
+  type RunsOptions,
+} from "./runs";
+import {
   collectLogs,
   collectStats,
   insertRecord,
@@ -33,6 +39,12 @@ export type AdmitResult =
 
 const RETENTION_MS = 180 * 86_400_000;
 const CACHE_TTL_MS = 15_000;
+/**
+ * Captured bodies may use this much of the database; past it the oldest
+ * bodies are dropped first. Metadata rows are never evicted for space.
+ */
+const STORAGE_BUDGET_BYTES = 6 * 1024 ** 3;
+const EVICT_BATCH = 500;
 
 /** Single SQLite-backed Durable Object holding users, passkeys, sessions, and tokens. */
 export class AuthStore extends DurableObject<Env> {
@@ -64,6 +76,7 @@ export class StatsStore extends DurableObject<Env> {
   private cache = new Map<string, { at: number; value: StatsResponse }>();
   private lastPrune = 0;
   private priceCache: Record<string, Price> | null = null;
+  private inserts = 0;
   private rateWindows = new Map<string, number[]>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -82,6 +95,7 @@ export class StatsStore extends DurableObject<Env> {
     const removed = this.ctx.storage.sql.exec(
       "DELETE FROM requests",
     ).rowsWritten;
+    this.ctx.storage.sql.exec("DELETE FROM payloads");
     this.cache.clear();
     return removed;
   }
@@ -89,6 +103,7 @@ export class StatsStore extends DurableObject<Env> {
   async record(record: RequestRecord): Promise<void> {
     insertRecord(this.exec, record);
     this.cache.clear();
+    if (++this.inserts % 50 === 0) this.evictPayloads();
     const now = Date.now();
     if (now - this.lastPrune > 86_400_000) {
       this.lastPrune = now;
@@ -96,6 +111,26 @@ export class StatsStore extends DurableObject<Env> {
         "DELETE FROM requests WHERE ts < ?",
         now - RETENTION_MS,
       );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM payloads WHERE ts < ?",
+        now - RETENTION_MS,
+      );
+    }
+  }
+
+  /** Drops the oldest captured bodies until the database is under budget. */
+  private evictPayloads(): void {
+    const sql = this.ctx.storage.sql;
+    for (
+      let round = 0;
+      round < 20 && sql.databaseSize > STORAGE_BUDGET_BYTES;
+      round++
+    ) {
+      const removed = sql.exec(
+        "DELETE FROM payloads WHERE request_id IN (SELECT request_id FROM payloads ORDER BY ts LIMIT ?)",
+        EVICT_BATCH,
+      ).rowsWritten;
+      if (removed === 0) break;
     }
   }
 
@@ -233,6 +268,18 @@ export class StatsStore extends DurableObject<Env> {
 
   logs(options: LogsOptions = {}): LogsResponse {
     return collectLogs(this.exec, { ...options, prices: this.getPrices() });
+  }
+
+  runs(options: RunsOptions = {}) {
+    return collectRuns(this.exec, options);
+  }
+
+  run(runId: string) {
+    return collectRun(this.exec, runId);
+  }
+
+  payload(requestId: string) {
+    return collectPayload(this.exec, requestId);
   }
 }
 

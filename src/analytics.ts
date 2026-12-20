@@ -1,8 +1,9 @@
 import type { Env } from "./env";
 
 /**
- * Per-request metadata only: counts, labels, timings, and token usage. Prompt
- * and completion content never reaches analytics or the stats store.
+ * Per-request metadata (counts, labels, timings, token usage) plus the full
+ * captured request and response, kept in the stats store for debugging.
+ * Analytics Engine and logs get metadata only.
  */
 
 export interface Usage {
@@ -37,6 +38,27 @@ export interface MeterResult {
   responseBytes?: number;
 }
 
+/** How a request joins an agent run; see identifyRun in runs.ts. */
+export interface RunInfo {
+  /** Groups requests into a run: a client session ID or a conversation hash. */
+  key: string;
+  session: string | null;
+  parentSession: string | null;
+  name: string | null;
+  /** The conversation's first user message, cut to 200 characters. */
+  title: string | null;
+  /** User messages in the conversation so far. */
+  turn: number;
+}
+
+/** Request and response exactly as they crossed the gateway. */
+export interface Capture {
+  requestHeaders: string | null;
+  requestBody: string | null;
+  responseBody: string | null;
+  truncated: boolean;
+}
+
 export interface RequestMeta {
   requestId: string;
   keyId: string | null;
@@ -63,6 +85,8 @@ export interface RequestMeta {
   thinking?: string | null;
   /** Messages (or Responses input items) in the request. */
   messages?: number | null;
+  run?: RunInfo | null;
+  capture?: Capture | null;
 }
 
 export interface RequestRecord extends RequestMeta {
@@ -184,6 +208,17 @@ function absorbUsage(
     usage.inputTokens = Math.max(usage.inputTokens, tokensEvaluated);
   }
   return timings;
+}
+
+/** A Responses API output item that is a tool call, by its name or type. */
+function itemToolName(item: unknown): string | undefined {
+  if (!item || typeof item !== "object") return undefined;
+  const value = item as Record<string, unknown>;
+  const type = typeof value.type === "string" ? value.type : "";
+  if (type === "function_call" || type === "custom_tool_call") {
+    return label(value.name, 64);
+  }
+  return type.endsWith("_call") ? label(type, 64) : undefined;
 }
 
 function extractAudioSeconds(
@@ -385,6 +420,24 @@ export class StreamMeter {
     if (model) this.model = model;
     const timings = absorbUsage(this.usage, json);
     if (timings) this.timings = timings;
+    // Responses API streams nest usage and the model in response.completed.
+    if (json.response && typeof json.response === "object") {
+      const response = json.response as Record<string, unknown>;
+      absorbUsage(this.usage, response);
+      const nested = label(response.model, 128);
+      if (nested) this.model = nested;
+    }
+    if (json.type === "response.output_item.done") {
+      const name = itemToolName(json.item);
+      if (name) this.tools.set(`response:${this.tools.size}`, name);
+    }
+    if (
+      typeof json.type === "string" &&
+      json.type.startsWith("response.") &&
+      json.type.endsWith(".delta")
+    ) {
+      this.ttftMs ??= elapsedMs;
+    }
 
     if (typeof json.content === "string" && json.content.length > 0) {
       this.ttftMs ??= elapsedMs;
@@ -470,6 +523,8 @@ export function buildRecord(
     toolCalls: tools.count,
     toolNames: tools.names,
     reasoningTokens: meter.reasoningTokens ?? null,
+    run: meta.run ?? null,
+    capture: meta.capture ?? null,
   };
 }
 

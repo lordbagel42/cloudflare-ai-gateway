@@ -692,6 +692,41 @@ add("get", "/api/logs", async ({ request }) => {
     }),
   );
 });
+add("get", "/api/logs/*", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const id = decodeURIComponent(
+    new URL(request.url).pathname.slice("/api/logs/".length),
+  );
+  const result = await env.STATS.get(env.STATS.idFromName("global")).payload(
+    id,
+  );
+  if (!result) throw new HttpError(404, "Request not found");
+  return jsonResponse(result);
+});
+add("get", "/api/runs", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const params = new URL(request.url).searchParams;
+  return jsonResponse(
+    await env.STATS.get(env.STATS.idFromName("global")).runs({
+      range: params.get("range") || undefined,
+      q: params.get("q") || undefined,
+      key: params.get("key") || undefined,
+      limit: Number(params.get("limit")) || undefined,
+    }),
+  );
+});
+add("get", "/api/runs/*", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  const id = decodeURIComponent(
+    new URL(request.url).pathname.slice("/api/runs/".length),
+  );
+  const result = await env.STATS.get(env.STATS.idFromName("global")).run(id);
+  if (!result) throw new HttpError(404, "Run not found");
+  return jsonResponse(result);
+});
 add("delete", "/api/stats", async ({ request }) => {
   const env = appEnv(request);
   await requireSession(env, request);

@@ -1458,6 +1458,111 @@ export const openApiSpec = {
         },
       },
     },
+    "/api/logs/{requestId}": {
+      get: {
+        tags: ["Analytics"],
+        summary: "One request's metadata and captured headers and bodies",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "requestId",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Captured request", {
+            type: "object",
+            properties: {
+              request: { type: "object", additionalProperties: true },
+              requestHeaders: {
+                type: ["object", "null"],
+                additionalProperties: { type: "string" },
+              },
+              requestBody: { type: ["string", "null"] },
+              responseBody: { type: ["string", "null"] },
+            },
+          }),
+          "401": errorResponse,
+          "404": errorResponse,
+        },
+      },
+    },
+    "/api/runs": {
+      get: {
+        tags: ["Analytics"],
+        summary: "Agent runs with any request in the range",
+        description:
+          "Chat and Responses requests group into runs by x-agent-run-id, an agent's session header (Claude Code, OpenCode, Codex, pi), prompt_cache_key, or else a hash of the system prompt and first user message.",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "range",
+            in: "query",
+            schema: {
+              type: "string",
+              enum: ["1h", "24h", "7d", "30d", "all"],
+              default: "24h",
+            },
+          },
+          {
+            name: "q",
+            in: "query",
+            description:
+              "Matches run ID, session, name, first message, model, client, or token name.",
+            schema: { type: "string" },
+          },
+          {
+            name: "key",
+            in: "query",
+            description: "Exact token name.",
+            schema: { type: "string" },
+          },
+          {
+            name: "limit",
+            in: "query",
+            schema: {
+              type: "integer",
+              minimum: 1,
+              maximum: 1000,
+              default: 200,
+            },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Runs, summary, and series", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+        },
+      },
+    },
+    "/api/runs/{runId}": {
+      get: {
+        tags: ["Analytics"],
+        summary:
+          "One run: steps with new input, reasoning, output, and tool calls with results",
+        security: sessionSecurity,
+        parameters: [
+          {
+            name: "runId",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Run transcript", {
+            type: "object",
+            additionalProperties: true,
+          }),
+          "401": errorResponse,
+          "404": errorResponse,
+        },
+      },
+    },
     "/api/upstreams": {
       get: {
         tags: ["Upstreams"],

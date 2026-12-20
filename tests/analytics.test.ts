@@ -97,6 +97,36 @@ describe("stream meter", () => {
     expect(result.usage.tokensPerSec).toBeGreaterThan(0);
   });
 
+  it("reads tool calls and nested usage from a Responses API stream", () => {
+    const meter = new StreamMeter();
+    const events = [
+      { type: "response.output_text.delta", delta: "Hi" },
+      {
+        type: "response.output_item.done",
+        item: { type: "function_call", name: "grep", call_id: "c1" },
+      },
+      {
+        type: "response.completed",
+        response: {
+          model: "gpt-oss-20b",
+          usage: { input_tokens: 7, output_tokens: 4 },
+        },
+      },
+    ];
+    meter.push(
+      encoder.encode(
+        events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""),
+      ),
+      25,
+    );
+    const result = meter.finish(50);
+    expect(result.toolCalls).toEqual({ grep: 1 });
+    expect(result.usage.inputTokens).toBe(7);
+    expect(result.usage.outputTokens).toBe(4);
+    expect(result.model).toBe("gpt-oss-20b");
+    expect(result.ttftMs).toBe(25);
+  });
+
   it("builds a record with fallbacks for empty usage", () => {
     const record = buildRecord(
       {
