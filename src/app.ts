@@ -609,6 +609,13 @@ add("get", "/api/stats", async ({ request }) => {
   });
   return jsonResponse(result);
 });
+add("delete", "/api/stats", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  assertSameOrigin(request);
+  const stub = env.STATS.get(env.STATS.idFromName("global"));
+  return jsonResponse({ removed: await stub.reset() });
+});
 add("get", "/api/upstreams", async ({ request }) => {
   const env = appEnv(request);
   await requireSession(env, request);

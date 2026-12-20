@@ -1176,6 +1176,18 @@ export const openApiSpec = {
           "401": errorResponse,
         },
       },
+      delete: {
+        tags: ["Analytics"],
+        summary: "Delete all recorded request analytics",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Rows removed", {
+            type: "object",
+            properties: { removed: { type: "integer" } },
+          }),
+          "401": errorResponse,
+        },
+      },
     },
     "/api/upstreams": {
       get: {

@@ -43,6 +43,15 @@ export class StatsStore extends DurableObject<Env> {
     return cursor.toArray() as Record<string, unknown>[];
   };
 
+  /** Deletes every recorded request; returns how many were removed. */
+  reset(): number {
+    const removed = this.ctx.storage.sql.exec(
+      "DELETE FROM requests",
+    ).rowsWritten;
+    this.cache.clear();
+    return removed;
+  }
+
   async record(record: RequestRecord): Promise<void> {
     insertRecord(this.exec, record);
     this.cache.clear();
