@@ -349,3 +349,168 @@ export async function getUpstreamsStatus(env: Env): Promise<{
   );
   return { upstreams: statuses };
 }
+
+/** Counters and gauges from llama.cpp's /metrics, keyed without the prefix. */
+export type LiveMetrics = Record<string, number>;
+
+export interface LiveSlot {
+  id: number;
+  nCtx: number;
+  processing: boolean;
+  /** Tokens held in this slot's context: prompt plus generated so far. */
+  contextTokens: number;
+  promptTokens: number;
+  cachedTokens: number;
+  decoded: number;
+  speculative: boolean;
+}
+
+export interface LiveTarget {
+  upstream: string;
+  /** The router model, or null for a single-model server. */
+  model: string | null;
+  ok: boolean;
+  error?: string;
+  /** Router models that are not loaded are listed but never woken. */
+  state?: string;
+  metrics?: LiveMetrics;
+  slots?: LiveSlot[];
+}
+
+const LIVE_TTL_MS = 1_500;
+let liveCache: { at: number; value: Promise<LiveTarget[]> } | undefined;
+
+/** Parses unlabeled llamacpp:* samples from Prometheus text. */
+export function parseLlamaMetrics(text: string): LiveMetrics {
+  const metrics: LiveMetrics = {};
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("llamacpp:")) continue;
+    const match = /^llamacpp:([a-z0-9_]+) (\S+)$/.exec(line.trim());
+    if (!match?.[1]) continue;
+    const value = Number(match[2]);
+    if (Number.isFinite(value)) metrics[match[1]] = value;
+  }
+  return metrics;
+}
+
+function parseSlots(raw: unknown): LiveSlot[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => {
+    const slot = (entry ?? {}) as Record<string, unknown>;
+    const num = (value: unknown) =>
+      typeof value === "number" && Number.isFinite(value) ? value : 0;
+    const next = Array.isArray(slot.next_token)
+      ? ((slot.next_token[0] ?? {}) as Record<string, unknown>)
+      : {};
+    const processing = slot.is_processing === true;
+    const promptTokens = num(slot.n_prompt_tokens);
+    const decoded = processing ? num(next.n_decoded) : 0;
+    return {
+      id: num(slot.id),
+      nCtx: num(slot.n_ctx),
+      processing,
+      contextTokens: promptTokens + decoded,
+      promptTokens,
+      cachedTokens: num(slot.n_prompt_tokens_cache),
+      decoded,
+      speculative: slot.speculative === true,
+    };
+  });
+}
+
+async function liveTargets(
+  env: Env,
+  upstream: UpstreamConfig,
+): Promise<LiveTarget[]> {
+  // A llama.cpp router lists each model with its load state; a single-model
+  // server has no status, so one unscoped target covers it.
+  let routed: Array<{ id: string; state: string }> = [];
+  try {
+    const response = await fetchWithTimeout(
+      env,
+      upstream,
+      "/v1/models",
+      { headers: { accept: "application/json" } },
+      2_500,
+    );
+    const payload = (await response.json()) as { data?: unknown };
+    if (Array.isArray(payload.data)) {
+      for (const entry of payload.data as Array<Record<string, unknown>>) {
+        const status = entry?.status as { value?: unknown } | undefined;
+        if (
+          typeof entry?.id === "string" &&
+          typeof status?.value === "string"
+        ) {
+          routed.push({ id: entry.id, state: status.value });
+        }
+      }
+    }
+  } catch (error) {
+    return [
+      {
+        upstream: upstream.name,
+        model: null,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    ];
+  }
+  if (routed.length === 0) routed = [{ id: "", state: "loaded" }];
+  return Promise.all(
+    routed.map(async ({ id, state }): Promise<LiveTarget> => {
+      const target: LiveTarget = {
+        upstream: upstream.name,
+        model: id || null,
+        ok: false,
+        ...(id ? { state } : {}),
+      };
+      if (state !== "loaded") return { ...target, ok: true };
+      const query = id ? `?model=${encodeURIComponent(id)}` : "";
+      try {
+        const [metrics, slots] = await Promise.all([
+          fetchWithTimeout(env, upstream, `/metrics${query}`, {}, 2_500),
+          fetchWithTimeout(
+            env,
+            upstream,
+            `/slots${query}`,
+            { headers: { accept: "application/json" } },
+            2_500,
+          ),
+        ]);
+        if (metrics.status === 404 || metrics.status === 501) {
+          // Not a llama.cpp server, or started without --metrics.
+          return { ...target, ok: true, state: "no metrics" };
+        }
+        return {
+          ...target,
+          ok: metrics.ok,
+          error: metrics.ok ? undefined : `/metrics returned ${metrics.status}`,
+          metrics: metrics.ok ? parseLlamaMetrics(await metrics.text()) : {},
+          slots: slots.ok ? parseSlots(await slots.json()) : [],
+        };
+      } catch (error) {
+        return {
+          ...target,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }),
+  );
+}
+
+/** Live llama.cpp counters and slot state from every upstream. */
+export async function getLiveMetrics(env: Env): Promise<{
+  at: number;
+  targets: LiveTarget[];
+}> {
+  const now = Date.now();
+  if (!liveCache || now - liveCache.at > LIVE_TTL_MS) {
+    liveCache = {
+      at: now,
+      value: Promise.all(
+        getUpstreams(env).map((upstream) => liveTargets(env, upstream)),
+      ).then((lists) => lists.flat()),
+    };
+  }
+  return { at: liveCache.at, targets: await liveCache.value };
+}

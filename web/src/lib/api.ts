@@ -430,3 +430,30 @@ export function formatAxisTime(timestamp: number, bucketMs: number): string {
     minute: "2-digit",
   });
 }
+
+export interface LiveSlot {
+  id: number;
+  nCtx: number;
+  processing: boolean;
+  contextTokens: number;
+  promptTokens: number;
+  cachedTokens: number;
+  decoded: number;
+  speculative: boolean;
+}
+
+export interface LiveTarget {
+  upstream: string;
+  model: string | null;
+  ok: boolean;
+  error?: string;
+  state?: string;
+  /** llamacpp:* samples without the prefix. */
+  metrics?: Record<string, number>;
+  slots?: LiveSlot[];
+}
+
+export interface LiveResponse {
+  at: number;
+  targets: LiveTarget[];
+}

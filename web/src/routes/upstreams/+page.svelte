@@ -2,6 +2,7 @@
 import { onMount } from "svelte";
 import { ApiError, api, formatRelative, type UpstreamStatus } from "#lib/api";
 import Icon from "#lib/components/Icon.svelte";
+import LiveMetrics from "#lib/components/LiveMetrics.svelte";
 
 let upstreams = $state<UpstreamStatus[]>([]);
 let loading = $state(true);
@@ -159,6 +160,9 @@ onMount(() => {
         </div>
       {/each}
     </div>
+
+    <h2 class="section-title">Live</h2>
+    <LiveMetrics />
 
     <div class="notice">
       <Icon name="shield" size={15} />

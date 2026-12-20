@@ -13,6 +13,7 @@ import {
 } from "#lib/api";
 import { fmt, stackSeries } from "#lib/charts";
 import Icon from "#lib/components/Icon.svelte";
+import LiveMetrics from "#lib/components/LiveMetrics.svelte";
 import RangePicker from "#lib/components/RangePicker.svelte";
 import TimeChart from "#lib/components/TimeChart.svelte";
 import { setRange, timeRange } from "#lib/range.svelte";
@@ -169,6 +170,9 @@ function tps(group: StatsGroup): string {
         <div class="stat-foot"><span>{fmt.percent(stats.summary.streamRate)} streamed</span><span class="sep">·</span><span>{stats.summary.uniqueModels} {stats.summary.uniqueModels === 1 ? "model" : "models"}</span></div>
       </div>
     </div>
+
+    <h2 class="section-title">Live</h2>
+    <LiveMetrics compact />
 
     <div class="grid-2">
       <div class="card chart-card">

@@ -62,6 +62,7 @@ import {
 } from "./proxy";
 import {
   checkUpstreamHealth,
+  getLiveMetrics,
   getUpstreams,
   getUpstreamsStatus,
   listAllModels,
@@ -685,6 +686,11 @@ add("get", "/api/upstreams", async ({ request }) => {
   const env = appEnv(request);
   await requireSession(env, request);
   return jsonResponse(await getUpstreamsStatus(env));
+});
+add("get", "/api/live", async ({ request }) => {
+  const env = appEnv(request);
+  await requireSession(env, request);
+  return jsonResponse(await getLiveMetrics(env));
 });
 
 // Models

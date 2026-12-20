@@ -1254,6 +1254,19 @@ export const openApiSpec = {
         },
       },
     },
+    "/api/live": {
+      get: {
+        tags: ["Upstreams"],
+        summary: "Live llama.cpp metrics and slot state from every host",
+        description:
+          "Parsed llamacpp:* counters from /metrics and per-slot context use from /slots, per upstream and loaded router model. Unloaded router models are listed but not woken.",
+        security: sessionSecurity,
+        responses: {
+          "200": jsonResponse("Live metrics", { type: "object" }),
+          "401": errorResponse,
+        },
+      },
+    },
     "/api/prices": {
       get: {
         tags: ["Analytics"],
