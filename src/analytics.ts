@@ -251,6 +251,9 @@ function extractAudioSeconds(
   }
   const duration = count(json.duration);
   if (duration !== undefined && duration >= 0) return duration;
+  // OpenAI transcription usage: { type: "duration", seconds }.
+  const usage = record(json.usage);
+  if (usage?.type === "duration") return count(usage.seconds);
   return undefined;
 }
 
@@ -377,6 +380,7 @@ export class StreamMeter {
   stopReason?: string | null;
   ttftMs?: number;
   responseBytes = 0;
+  audioSeconds?: number;
   reasoned = false;
   /** Streamed tool calls keyed by choice and tool index. */
   private tools = new Map<string, string>();
@@ -430,6 +434,7 @@ export class StreamMeter {
       stopReason: this.stopReason ?? null,
       ttftMs: this.ttftMs ?? null,
       responseBytes: this.responseBytes,
+      audioSeconds: this.audioSeconds ?? null,
       toolCalls,
       reasoningTokens: this.usage.reasoningTokens ?? null,
       reasoned: this.reasoned,
@@ -461,6 +466,10 @@ export class StreamMeter {
     const json = event as Record<string, unknown>;
     const model = label(json.model, 128);
     if (model) this.model = model;
+    // Streamed transcriptions end with transcript.text.done carrying usage.
+    if (json.type === "transcript.text.done") {
+      this.audioSeconds = extractAudioSeconds(json);
+    }
     const timings = absorbUsage(this.usage, json);
     if (timings) this.timings = timings;
     // Responses API streams nest usage and the model in response.completed.

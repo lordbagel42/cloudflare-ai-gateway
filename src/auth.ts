@@ -230,7 +230,17 @@ export function extractApiKey(headers: Headers): string | undefined {
   if (apiKey) return apiKey;
   const authorization = headers.get("authorization");
   const match = authorization?.match(/^Bearer\s+(.+)$/i);
-  return match?.[1]?.trim() || undefined;
+  if (match?.[1]?.trim()) return match[1].trim();
+  // Browsers cannot set headers on a WebSocket, so they offer the key as a
+  // subprotocol, as OpenAI's Realtime API does.
+  if (headers.get("upgrade")?.toLowerCase() === "websocket") {
+    const offered = headers.get("sec-websocket-protocol") ?? "";
+    for (const protocol of offered.split(",")) {
+      const value = protocol.trim();
+      if (value.startsWith("gw-key.")) return value.slice(7) || undefined;
+    }
+  }
+  return undefined;
 }
 
 export interface TokenInfo {

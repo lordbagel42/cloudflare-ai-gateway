@@ -29,6 +29,8 @@ export interface UpstreamConfig {
   /** Model id patterns; `*` matches any suffix/prefix. */
   models?: string[];
   headers?: Record<string, string>;
+  /** Serves live transcription at /v1/audio/transcriptions/stream (WebSocket). */
+  realtime?: boolean;
 }
 
 interface RawUpstream {
@@ -38,6 +40,7 @@ interface RawUpstream {
   binding?: unknown;
   default?: unknown;
   audio?: unknown;
+  realtime?: unknown;
   models?: unknown;
   headers?: unknown;
 }
@@ -96,6 +99,7 @@ function normalizeUpstream(
         ? raw.binding.trim()
         : undefined,
     audio: raw.audio === true,
+    ...(raw.realtime === true ? { realtime: true } : {}),
     models,
     headers,
   };

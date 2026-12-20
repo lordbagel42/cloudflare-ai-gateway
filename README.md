@@ -115,10 +115,11 @@ not apply.)
 
 ### Current deployment
 
-| Host                                        | Address              | VPC service                                             | Binding      | Serves                                                                                                                            |
-| ------------------------------------------- | -------------------- | ------------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| Tower RX 550 (LXC 223, llama.cpp router)    | `192.168.0.223:8080` | `rx550-llama` `01a29099-2a74-70c3-816a-228eaaa849b0`    | `RX550_VPC`  | `julia-1`, `d1-omni-600m` (`/v1/systemone`), `qwen3-asr-0.6b` (`/v1/audio/transcriptions`), `qwen3-tts-0.6b` (`/v1/audio/speech`) |
-| LEGION (`local-glimmer.service`, llama.cpp) | `127.0.0.1:8001`     | `legion-glimmer` `01a290be-0ccf-7ab2-8e8a-06255dd8f40d` | `LEGION_VPC` | `muse-glimmer-1.5-30b-uncensored`                                                                                                 |
+| Host                                        | Address              | VPC service                                             | Binding         | Serves                                                                                           |
+| ------------------------------------------- | -------------------- | ------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------ |
+| Tower RX 550 (LXC 223, llama.cpp router)    | `192.168.0.223:8080` | `rx550-llama` `01a29099-2a74-70c3-816a-228eaaa849b0`    | `RX550_VPC`     | `julia-1`, `d1-omni-600m` (`/v1/systemone`), `qwen3-tts-0.6b` (`/v1/audio/speech`)               |
+| Tower LXC 223, streaming speech-to-text     | `192.168.0.223:8090` | `rx550-stt` `01a292d4-8095-7151-8e33-86b6cfdbe8c4`      | `RX550_STT_VPC` | `kroko-asr-en-streaming` (`/v1/audio/transcriptions`, live at `/v1/audio/transcriptions/stream`) |
+| LEGION (`local-glimmer.service`, llama.cpp) | `127.0.0.1:8001`     | `legion-glimmer` `01a290be-0ccf-7ab2-8e8a-06255dd8f40d` | `LEGION_VPC`    | `muse-glimmer-1.5-30b-uncensored`                                                                |
 
 `rx550-llama` rides the existing `optiplex` tunnel
 (`a94c53ea-06e2-47ec-bfba-77bb0a5db5a6`), whose connector already runs on the
@@ -314,10 +315,17 @@ curl https://ai.raygen.dev/v1/chat/completions \
   -H "content-type: application/json" \
   -d '{"model":"decision-1.5b","messages":[{"role":"user","content":"classify this"}]}'
 
-# Audio transcription (routed by model or ?upstream=rx550-whisper)
+# Audio transcription (routed by model); add -F stream=true for SSE deltas
 curl https://ai.raygen.dev/v1/audio/transcriptions \
   -H "authorization: Bearer $GATEWAY_TOKEN" \
-  -F model=whisper-large-v3-turbo -F file=@sample.wav
+  -F model=kroko-asr-en-streaming -F file=@sample.wav
+
+# Live transcription: WebSocket, send 16 kHz PCM16 frames then {"type":"end"};
+# receive partial / final / done JSON frames (browsers: subprotocols
+# ["gw-stt", "gw-key.<key>"]). The audio frames pass straight through to the
+# speech host, so a long session costs the Worker no CPU per frame.
+websocat -H "authorization: Bearer $GATEWAY_TOKEN" \
+  wss://ai.raygen.dev/v1/audio/transcriptions/stream
 
 # Audio speech
 curl https://ai.raygen.dev/v1/audio/speech \

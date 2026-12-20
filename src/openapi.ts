@@ -1690,6 +1690,30 @@ export const openApiSpec = {
         },
       },
     },
+    "/v1/audio/transcriptions/stream": {
+      get: {
+        tags: ["Inference"],
+        summary: "Live transcription over a WebSocket",
+        description:
+          'Upgrade to a WebSocket and send binary frames of 16-bit little-endian PCM, 16 kHz mono (or set sample_rate), then a text frame {"type":"end"}. The server sends JSON frames: ready, partial {segment, text} as the hypothesis grows, final {segment, text} when a pause ends a segment, and done {text, usage} before closing. Browsers authenticate with the subprotocols ["gw-stt", "gw-key.<API key>"]; other clients can send Authorization. Without model, the realtime speech host\'s model is used.',
+        security: inferenceSecurity,
+        parameters: [
+          { name: "model", in: "query", schema: { type: "string" } },
+          {
+            name: "sample_rate",
+            in: "query",
+            schema: { type: "integer", default: 16000 },
+          },
+        ],
+        responses: {
+          "101": { description: "Switching to WebSocket" },
+          "400": errorResponse,
+          "401": errorResponse,
+          "403": errorResponse,
+          "426": errorResponse,
+        },
+      },
+    },
     "/v1/traces": {
       post: {
         tags: ["Observability"],

@@ -27,7 +27,13 @@ import {
 } from "./scope";
 import type { AdmitCheck } from "./store";
 import { type Span, type Trace, traceOf } from "./trace";
-import { fetchUpstream, listAllModels, resolveUpstream } from "./upstreams";
+import {
+  discoverModels,
+  fetchUpstream,
+  getUpstreams,
+  listAllModels,
+  resolveUpstream,
+} from "./upstreams";
 
 export interface ProxyContext {
   env: Env;
@@ -804,6 +810,7 @@ export async function proxyMultipartAudio(
     });
   }
   let model: string | null = null;
+  let stream = false;
   let requestBody = bodyText(raw, contentType);
   let uploaded: AudioBlob[] = contentType.toLowerCase().startsWith("audio/")
     ? [{ bytes: new Uint8Array(raw), contentType }]
@@ -815,6 +822,7 @@ export async function proxyMultipartAudio(
       }).formData();
       const value = form.get("model");
       if (typeof value === "string" && value) model = value;
+      stream = form.get("stream") === "true";
       requestBody = describeForm(form);
       uploaded = await audioFromForm(form);
     } catch {
@@ -853,7 +861,7 @@ export async function proxyMultipartAudio(
     gatewayPath,
     endpointKind: kind,
     model,
-    stream: false,
+    stream,
     requestBytes: raw.byteLength,
     startedAt,
     authKind: "api_key",
@@ -1048,4 +1056,102 @@ export function recordRejected(
     }),
   });
   return trace.traceId;
+}
+
+/**
+ * Live transcription over a WebSocket. The client's socket is handed straight
+ * to the speech host's, so the runtime relays audio frames without running
+ * JavaScript per frame; the gateway records the session when it opens.
+ */
+export async function proxyTranscriptionStream(
+  ctx: ProxyContext,
+  auth: ProxyAuth,
+  request: Request,
+): Promise<Response> {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    throw new HttpError(426, "Connect with a WebSocket", {
+      code: "upgrade_required",
+      headers: { upgrade: "websocket" },
+    });
+  }
+  const requestId = randomId("req");
+  const startedAt = performance.now();
+  joinTrace(request, requestId, "audio_transcription");
+  const url = new URL(request.url);
+  const upstreams = getUpstreams(ctx.env);
+  const realtime = upstreams.find((upstream) => upstream.realtime);
+  // Without a model, the realtime host's first model is used.
+  const model =
+    url.searchParams.get("model") ||
+    (realtime ? (await discoverModels(ctx.env, realtime)).models[0] : null) ||
+    null;
+  const resolved = await routeUpstream(ctx.env, request, {
+    model,
+    upstreamName: url.searchParams.get("upstream"),
+  });
+  const upstream = resolved.upstream;
+  if (!upstream.realtime) {
+    throw new HttpError(400, `Model ${model ?? "(none)"} cannot stream audio`, {
+      code: "model_not_streaming",
+    });
+  }
+  await enforceScopes(ctx, auth, request, {
+    endpoint: "audio_transcription",
+    model,
+    upstream: upstream.name,
+  });
+  const headers = gatewayHeaders(request, upstream, requestId);
+  headers.set("upgrade", "websocket");
+  const forwarded = new URLSearchParams();
+  for (const name of ["sample_rate", "language"]) {
+    const value = url.searchParams.get(name);
+    if (value) forwarded.set(name, value);
+  }
+  const query = forwarded.toString();
+  const base: BaseFinalizeArgs = {
+    env: ctx.env,
+    waitUntil: ctx.waitUntil,
+    auth,
+    request,
+    requestId,
+    upstream,
+    gatewayPath: "/v1/audio/transcriptions/stream",
+    endpointKind: "audio_transcription",
+    model,
+    stream: true,
+    requestBytes: 0,
+    startedAt,
+    authKind: "api_key",
+  };
+  let response: Response;
+  try {
+    response = await sendUpstream(
+      base,
+      `/v1/audio/transcriptions/stream${query ? `?${query}` : ""}`,
+      { method: "GET", headers },
+    );
+  } catch (error) {
+    return upstreamFailure(base, error);
+  }
+  const socket = response.webSocket;
+  if (response.status !== 101 || !socket) {
+    return relayResponse(base, response, { parseJson: true, record: true });
+  }
+  finalizeRequest({
+    ...base,
+    status: 101,
+    errorType: null,
+    responseBytes: 0,
+    meter: EMPTY_METER,
+  });
+  const out = new Headers({ "x-gateway-request-id": requestId });
+  const trace = traceOf(request);
+  if (trace) out.set("x-gateway-trace-id", trace.traceId);
+  // Browsers authenticate with the subprotocols ["gw-stt", "gw-key.<key>"];
+  // the handshake must accept one of them, and never the key.
+  const offered = request.headers.get("sec-websocket-protocol") ?? "";
+  if (offered.split(",").some((p) => p.trim() === "gw-stt")) {
+    out.set("sec-websocket-protocol", "gw-stt");
+  }
+  return new Response(null, { status: 101, webSocket: socket, headers: out });
 }

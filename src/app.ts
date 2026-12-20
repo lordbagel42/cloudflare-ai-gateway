@@ -68,6 +68,7 @@ import {
   proxyModels,
   proxyMultipartAudio,
   proxyNative,
+  proxyTranscriptionStream,
   recordRejected,
 } from "./proxy";
 import {
@@ -1100,6 +1101,12 @@ add("post", "/v1/audio/speech", ({ request }) =>
     "audio_speech",
   ),
 );
+// Live transcription: a WebSocket of 16 kHz PCM16 audio in, JSON partials out.
+add("get", "/v1/audio/transcriptions/stream", async ({ request }) => {
+  const env = appEnv(request);
+  const auth = await requireProxyAuth(env, request);
+  return proxyTranscriptionStream(proxyContext(env, request), auth, request);
+});
 add("post", "/v1/audio/transcriptions", ({ request }) =>
   handleMultipartAudio(
     appEnv(request),

@@ -60,12 +60,17 @@
       "remote": true
     },
     {
+      "binding": "RX550_STT_VPC",
+      "service_id": "01a292d4-8095-7151-8e33-86b6cfdbe8c4",
+      "remote": true
+    },
+    {
       "binding": "LEGION_VPC",
       "service_id": "01a290be-0ccf-7ab2-8e8a-06255dd8f40d",
       "remote": true
     }
   ],
   "vars": {
-    "UPSTREAMS": "[{\"name\": \"rx550\", \"url\": \"http://rx550-llama:8080\", \"binding\": \"RX550_VPC\", \"default\": true, \"audio\": true}, {\"name\": \"legion\", \"url\": \"http://legion-glimmer:8001\", \"binding\": \"LEGION_VPC\"}]"
+    "UPSTREAMS": "[{\"name\": \"rx550\", \"url\": \"http://rx550-llama:8080\", \"binding\": \"RX550_VPC\", \"default\": true, \"audio\": true}, {\"name\": \"legion\", \"url\": \"http://legion-glimmer:8001\", \"binding\": \"LEGION_VPC\"}, {\"name\": \"rx550-stt\", \"url\": \"http://rx550-stt:8090\", \"binding\": \"RX550_STT_VPC\", \"realtime\": true, \"models\": [\"kroko-*\"]}]"
   }
 }
