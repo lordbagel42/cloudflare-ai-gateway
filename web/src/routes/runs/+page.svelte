@@ -121,6 +121,26 @@ function pretty(text: string): string {
 
 const times = $derived((list?.series ?? []).map((p) => p.t));
 
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)] ?? null;
+}
+
+/** Output tokens over generation time across the run, plus per-step spread. */
+const speed = $derived.by(() => {
+  const steps = (detail?.steps ?? []).filter((s) => s.tokensPerSec && s.outputTokens > 0);
+  const tokens = steps.reduce((sum, s) => sum + s.outputTokens, 0);
+  const seconds = steps.reduce((sum, s) => sum + s.outputTokens / (s.tokensPerSec ?? 1), 0);
+  const rates = steps.map((s) => s.tokensPerSec ?? 0);
+  return {
+    overall: seconds > 0 ? tokens / seconds : null,
+    p50: median(rates),
+    max: rates.length ? Math.max(...rates) : null,
+    ttft: median((detail?.steps ?? []).flatMap((s) => (s.ttftMs === null ? [] : [s.ttftMs]))),
+  };
+});
+
 /** Steps grouped by the user turn they answer. */
 const turns = $derived.by(() => {
   const groups: Array<{ turn: number | null; steps: Array<{ step: RunStep; index: number }> }> = [];
@@ -215,7 +235,7 @@ function statusClass(status: number): string {
       <div style="display:flex;align-items:center;gap:10px"><div class="spinner"></div>Loading runs…</div>
     </div>
   {:else if runId && detail}
-    <div class="stat-grid">
+    <div class="stat-grid run-stats">
       <div class="stat-card">
         <div class="stat-top"><span>Steps</span><span class="stat-icon"><Icon name="activity" size={15} /></span></div>
         <div class="stat-value">{detail.run.steps}</div>
@@ -234,7 +254,15 @@ function statusClass(status: number): string {
       <div class="stat-card">
         <div class="stat-top"><span>Duration</span><span class="stat-icon"><Icon name="clock" size={15} /></span></div>
         <div class="stat-value">{fmt.duration(detail.run.durationMs)}</div>
-        <div class="stat-foot"><span>{fmt.duration(detail.run.modelMs)} in model</span><span class="sep">·</span><span>{fmt.duration(Math.max(0, detail.run.durationMs - detail.run.modelMs))} tools and client</span></div>
+        <div class="stat-foot"><span>{fmt.duration(detail.run.modelMs)} model</span><span class="sep">·</span><span>{fmt.duration(Math.max(0, detail.run.durationMs - detail.run.modelMs))} tools</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-top"><span>Generation speed</span><span class="stat-icon"><Icon name="activity" size={15} /></span></div>
+        <div class="stat-value">{speed.overall ? speed.overall.toFixed(1) : "—"}<small>tok/s</small></div>
+        <div class="stat-foot">
+          {#if speed.p50 !== null}<span title="Median step">p50 {speed.p50.toFixed(0)}</span><span class="sep">·</span><span title="Fastest step">max {speed.max?.toFixed(0)}</span>{/if}
+          {#if speed.ttft !== null}{#if speed.p50 !== null}<span class="sep">·</span>{/if}<span title="Median time to first token">ttft {formatMs(speed.ttft)}</span>{/if}
+        </div>
       </div>
     </div>
 
@@ -308,6 +336,7 @@ function statusClass(status: number): string {
             <span class="faint step-meta">
               {formatMs(step.ms)}{#if step.ttftMs !== null} · ttft {formatMs(step.ttftMs)}{/if}
               · {formatNumber(step.inputTokens)} in{#if step.cachedTokens > 0} ({formatNumber(step.cachedTokens)} cached){/if} · {formatNumber(step.outputTokens)} out
+              {#if step.tokensPerSec} · {step.tokensPerSec.toFixed(1)} tok/s{/if}
               {#if step.stopReason} · {step.stopReason}{/if}
             </span>
             <a class="link step-raw" href="/logs?q={step.requestId}&id={step.requestId}">Raw</a>
@@ -465,6 +494,9 @@ function statusClass(status: number): string {
   .step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .step-num { color: var(--text-muted); font-size: 12px; }
   .step-meta { font-size: 11.5px; }
+  @media (min-width: 1121px) {
+    .run-stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  }
   .step-raw { margin-left: auto; font-size: 12px; }
   .msg { border-left: 2px solid var(--border); padding-left: 12px; display: flex; flex-direction: column; gap: 6px; }
   .msg-out { border-left-color: #0070f3; }
