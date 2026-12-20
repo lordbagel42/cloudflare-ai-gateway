@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS tokens (
   expires_at INTEGER,
   revoked_at INTEGER,
   last_used_at INTEGER,
-  parent_id TEXT
+  parent_id TEXT,
+  scope TEXT
 );
 CREATE INDEX IF NOT EXISTS tokens_user ON tokens (user_id);
 CREATE INDEX IF NOT EXISTS tokens_parent ON tokens (parent_id);
@@ -56,6 +57,11 @@ CREATE TABLE IF NOT EXISTS login_failures (
   reset_at INTEGER NOT NULL
 );
 `;
+
+/** Columns added after the first release, applied to existing tables. */
+export const AUTH_MIGRATIONS: Array<
+  [table: string, column: string, type: string]
+> = [["tokens", "scope", "TEXT"]];
 
 export interface UserRow {
   id: string;
@@ -105,6 +111,8 @@ export interface TokenRow {
   last_used_at: number | null;
   /** Token that minted this short-lived token; the child dies with it. */
   parent_id: string | null;
+  /** JSON TokenScope; null means unrestricted. */
+  scope: string | null;
 }
 
 /** A token row plus the state of the token that minted it, if any. */
@@ -112,6 +120,7 @@ export interface TokenAuthRow extends TokenRow {
   parent_found: string | null;
   parent_expires_at: number | null;
   parent_revoked_at: number | null;
+  parent_scope: string | null;
 }
 
 export type SqlValue = string | number | null;
@@ -412,8 +421,8 @@ export async function insertToken(env: Env, row: TokenRow): Promise<void> {
   await d1
     .prepare(
       `INSERT INTO tokens
-        (id, user_id, name, prefix, hash, kind, created_at, expires_at, revoked_at, last_used_at, parent_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, user_id, name, prefix, hash, kind, created_at, expires_at, revoked_at, last_used_at, parent_id, scope)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       row.id,
@@ -427,6 +436,7 @@ export async function insertToken(env: Env, row: TokenRow): Promise<void> {
       row.revoked_at,
       row.last_used_at,
       row.parent_id,
+      row.scope,
     )
     .run();
 }
@@ -440,7 +450,7 @@ export async function getTokenByHash(
     (await d1
       .prepare(
         `SELECT t.*, p.id AS parent_found, p.expires_at AS parent_expires_at,
-                p.revoked_at AS parent_revoked_at
+                p.revoked_at AS parent_revoked_at, p.scope AS parent_scope
            FROM tokens t LEFT JOIN tokens p ON p.id = t.parent_id
           WHERE t.hash = ?`,
       )
@@ -485,7 +495,12 @@ export async function touchToken(
 export async function updateToken(
   env: Env,
   id: string,
-  fields: { name?: string; revoked_at?: number | null },
+  fields: {
+    name?: string;
+    revoked_at?: number | null;
+    expires_at?: number | null;
+    scope?: string | null;
+  },
 ): Promise<TokenRow | undefined> {
   const d1 = await db(env);
   const sets: string[] = [];
@@ -494,9 +509,11 @@ export async function updateToken(
     sets.push("name = ?");
     values.push(fields.name);
   }
-  if (fields.revoked_at !== undefined) {
-    sets.push("revoked_at = ?");
-    values.push(fields.revoked_at);
+  for (const column of ["revoked_at", "expires_at", "scope"] as const) {
+    if (fields[column] !== undefined) {
+      sets.push(`${column} = ?`);
+      values.push(fields[column]);
+    }
   }
   if (sets.length > 0) {
     await d1

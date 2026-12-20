@@ -1,3 +1,5 @@
+import { BUDGET_PERIODS, SCOPE_ENDPOINTS } from "./scope";
+
 const errorSchema = {
   type: "object",
   properties: {
@@ -155,6 +157,73 @@ export const openApiSpec = {
           lastUsedAt: { type: ["integer", "null"] },
           kind: { type: "string" },
           status: { type: "string", enum: ["active", "expired", "revoked"] },
+          parentId: {
+            type: ["string", "null"],
+            description: "Token that minted this short-lived token",
+          },
+          scope: {
+            oneOf: [
+              { $ref: "#/components/schemas/TokenScope" },
+              { type: "null" },
+            ],
+          },
+          usage: {
+            type: "object",
+            description:
+              "Budget use in the current window, present when the token has a budget. Includes tokens it minted.",
+            properties: {
+              tokens: { type: "integer" },
+              requests: { type: "integer" },
+              since: { type: "integer" },
+            },
+          },
+        },
+      },
+      TokenScope: {
+        type: "object",
+        description:
+          "Limits on an API token; omitted fields are unrestricted. A short-lived token is bound by its own scope and its parent's.",
+        properties: {
+          models: {
+            type: "array",
+            items: { type: "string" },
+            description: "Model ids or wildcard patterns such as qwen3-*",
+          },
+          upstreams: { type: "array", items: { type: "string" } },
+          endpoints: {
+            type: "array",
+            items: { type: "string", enum: [...SCOPE_ENDPOINTS] },
+          },
+          budget: {
+            type: "object",
+            properties: {
+              tokens: { type: "integer", minimum: 1 },
+              requests: { type: "integer", minimum: 1 },
+              period: {
+                type: "string",
+                enum: [...BUDGET_PERIODS],
+                default: "month",
+                description:
+                  "Windows start at UTC boundaries; weeks start Monday.",
+              },
+            },
+          },
+          rpm: {
+            type: "integer",
+            minimum: 1,
+            description: "Requests per minute",
+          },
+          maxOutputTokens: {
+            type: "integer",
+            minimum: 1,
+            description:
+              "Caps max_tokens, max_completion_tokens, and max_output_tokens",
+          },
+          ips: {
+            type: "array",
+            items: { type: "string" },
+            description: "Client IPs or IPv4 CIDR ranges",
+          },
         },
       },
       TokenCreated: {
@@ -1123,6 +1192,7 @@ export const openApiSpec = {
               type: ["integer", "null"],
               description: "Omit or null for no expiry",
             },
+            scope: { $ref: "#/components/schemas/TokenScope" },
           },
           required: ["name"],
         }),
@@ -1137,7 +1207,7 @@ export const openApiSpec = {
     "/api/tokens/{id}": {
       patch: {
         tags: ["Tokens"],
-        summary: "Rename or revoke a token",
+        summary: "Rename, revoke, rescope, or change the expiry of a token",
         security: sessionSecurity,
         parameters: [
           {
@@ -1152,6 +1222,17 @@ export const openApiSpec = {
           properties: {
             name: { type: "string" },
             revoked: { type: "boolean" },
+            scope: {
+              oneOf: [
+                { $ref: "#/components/schemas/TokenScope" },
+                { type: "null" },
+              ],
+              description: "Replaces the whole scope; null removes every limit",
+            },
+            expiresAt: {
+              type: ["integer", "null"],
+              description: "Expiry in ms since the epoch; null never expires",
+            },
           },
         }),
         responses: {
@@ -1189,6 +1270,11 @@ export const openApiSpec = {
           properties: {
             name: { type: "string" },
             ttlSeconds: { type: "integer", minimum: 30, default: 3600 },
+            scope: {
+              $ref: "#/components/schemas/TokenScope",
+              description:
+                "Further limits; the parent token's scope still applies",
+            },
           },
         }),
         responses: {

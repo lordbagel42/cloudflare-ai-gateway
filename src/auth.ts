@@ -25,6 +25,7 @@ import {
 } from "./db";
 import type { Env } from "./env";
 import { HttpError } from "./http";
+import { decodeScope, type OwnedScope, type TokenScope } from "./scope";
 
 const encoder = new TextEncoder();
 export const SESSION_COOKIE = "gw_session";
@@ -242,6 +243,8 @@ export interface TokenInfo {
   lastUsedAt: number | null;
   kind: string;
   status: "active" | "expired" | "revoked";
+  parentId: string | null;
+  scope: TokenScope | null;
 }
 
 export function tokenStatus(
@@ -264,6 +267,8 @@ export function tokenInfo(row: TokenRow): TokenInfo {
     lastUsedAt: row.last_used_at,
     kind: row.kind,
     status: tokenStatus(row),
+    parentId: row.parent_id,
+    scope: decodeScope(row.scope),
   };
 }
 
@@ -275,6 +280,7 @@ export async function createApiToken(
     expiresAt?: number | null;
     kind?: string;
     parentId?: string | null;
+    scope?: TokenScope | null;
   },
 ): Promise<{ token: string; row: TokenRow; info: TokenInfo }> {
   const raw = `gw_${randomToken(32)}`;
@@ -291,6 +297,7 @@ export async function createApiToken(
     last_used_at: null,
     kind: options.kind ?? "standard",
     parent_id: options.parentId ?? null,
+    scope: options.scope ? JSON.stringify(options.scope) : null,
   };
   await insertToken(env, row);
   return { token: raw, row, info: tokenInfo(row) };
@@ -299,6 +306,8 @@ export async function createApiToken(
 export interface ApiKeyAuth {
   token: TokenRow;
   userId: string;
+  /** This token's scope and the scope of the token that minted it. */
+  scopes: OwnedScope[];
 }
 
 export async function getApiKeyAuth(
@@ -327,7 +336,14 @@ export async function getApiKeyAuth(
     await touchToken(env, row.id, now);
     row.last_used_at = now;
   }
-  return { token: row, userId: row.user_id };
+  const scopes: OwnedScope[] = [];
+  const own = decodeScope(row.scope);
+  if (own) scopes.push({ keyId: row.id, scope: own });
+  const inherited = row.parent_id ? decodeScope(row.parent_scope) : null;
+  if (inherited && row.parent_id) {
+    scopes.push({ keyId: row.parent_id, scope: inherited });
+  }
+  return { token: row, userId: row.user_id, scopes };
 }
 
 export async function checkLoginRateLimit(

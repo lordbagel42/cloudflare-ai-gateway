@@ -8,8 +8,12 @@ import {
   type ShortLivedCreated,
   type TokenCreated,
   type TokenInfo,
+  type UpstreamStatus,
+  formatTokens,
 } from "#lib/api";
 import Icon from "#lib/components/Icon.svelte";
+import ScopeEditor from "#lib/components/ScopeEditor.svelte";
+import { fromDraft, PERIODS, type ScopeDraft, scopeChips, toDraft } from "#lib/scope";
 
 let tokens = $state<TokenInfo[]>([]);
 let loading = $state(true);
@@ -24,6 +28,17 @@ let shortName = $state("");
 let shortTtl = $state("3600");
 let shortCreating = $state(false);
 let shortCreated = $state<ShortLivedCreated | null>(null);
+
+let createLimits = $state(false);
+let createDraft = $state<ScopeDraft>(toDraft(null));
+let modelIds = $state<string[]>([]);
+let upstreamNames = $state<string[]>([]);
+
+let editingId = $state<string | null>(null);
+let editName = $state("");
+let editExpiry = $state("keep");
+let editDraft = $state<ScopeDraft>(toDraft(null));
+let saving = $state(false);
 
 let pendingDelete = $state<string | null>(null);
 let busyId = $state<string | null>(null);
@@ -59,7 +74,71 @@ async function load() {
 
 onMount(() => {
   void load();
+  void api<{ upstreams: UpstreamStatus[] }>("/api/upstreams")
+    .then((result) => {
+      upstreamNames = result.upstreams.map((u) => u.name);
+      modelIds = [...new Set(result.upstreams.flatMap((u) => u.models))]
+        .filter((m) => !m.includes("*"))
+        .sort();
+    })
+    .catch(() => {});
 });
+
+const editExpiryOptions = [
+  { value: "keep", label: "Keep current" },
+  { value: "never", label: "Never expires" },
+  { value: "3600", label: "1 hour from now" },
+  { value: "86400", label: "24 hours from now" },
+  { value: "604800", label: "7 days from now" },
+  { value: "2592000", label: "30 days from now" },
+  { value: "7776000", label: "90 days from now" },
+];
+
+function startEdit(token: TokenInfo) {
+  editingId = token.id;
+  editName = token.name;
+  editExpiry = "keep";
+  editDraft = toDraft(token.scope);
+}
+
+async function saveEdit(token: TokenInfo) {
+  if (saving) return;
+  saving = true;
+  error = "";
+  try {
+    const body: Record<string, unknown> = {
+      name: editName.trim() || token.name,
+      scope: fromDraft(editDraft),
+    };
+    if (editExpiry === "never") body.expiresAt = null;
+    else if (editExpiry !== "keep") body.expiresAt = Date.now() + Number(editExpiry) * 1000;
+    await api(`/api/tokens/${token.id}`, { method: "PATCH", body: JSON.stringify(body) });
+    editingId = null;
+    await load();
+  } catch (err) {
+    error = err instanceof ApiError ? err.message : "Could not update token.";
+  } finally {
+    saving = false;
+  }
+}
+
+function budgetLine(token: TokenInfo): { text: string; share: number } | null {
+  const budget = token.scope?.budget;
+  if (!budget) return null;
+  const used = token.usage ?? { tokens: 0, requests: 0 };
+  const period = PERIODS.find((p) => p.value === budget.period)?.label ?? "";
+  const parts: string[] = [];
+  let share = 0;
+  if (budget.tokens) {
+    parts.push(`${formatTokens(used.tokens)} / ${formatTokens(budget.tokens)} tokens`);
+    share = Math.max(share, used.tokens / budget.tokens);
+  }
+  if (budget.requests) {
+    parts.push(`${used.requests} / ${budget.requests} req`);
+    share = Math.max(share, used.requests / budget.requests);
+  }
+  return { text: `${parts.join(" · ")} ${period}`, share: Math.min(1, share) };
+}
 
 async function copySecret(value: string, marker: string) {
   try {
@@ -85,12 +164,15 @@ async function handleCreate(event: SubmitEvent) {
     if (createExpiry !== "never") {
       body.expiresInSeconds = Number(createExpiry);
     }
+    if (createLimits) body.scope = fromDraft(createDraft);
     const result = await api<TokenCreated>("/api/tokens", {
       method: "POST",
       body: JSON.stringify(body),
     });
     created = result;
     createName = "";
+    createDraft = toDraft(null);
+    createLimits = false;
     await load();
   } catch (err) {
     error = err instanceof ApiError ? err.message : "Could not create token.";
@@ -222,7 +304,7 @@ function statusClass(status: TokenInfo["status"]): string {
   {/if}
 
   <div class="grid-2">
-    <div class="card">
+    <div class="card" style={createLimits ? "grid-column: 1 / -1" : ""}>
       <div class="card-header">
         <div>
           <div class="card-title">Create API token</div>
@@ -254,6 +336,12 @@ function statusClass(status: TokenInfo["status"]): string {
           {creating ? "Creating…" : "Create"}
         </button>
       </form>
+      <button type="button" class="link-button scope-toggle" onclick={() => (createLimits = !createLimits)} aria-expanded={createLimits}>
+        {createLimits ? "Remove limits" : "Add limits: models, hosts, endpoints, budgets, rate…"}
+      </button>
+      {#if createLimits}
+        <ScopeEditor bind:draft={createDraft} models={modelIds} upstreams={upstreamNames} />
+      {/if}
     </div>
 
     <div class="card">
@@ -335,6 +423,7 @@ function statusClass(status: TokenInfo["status"]): string {
               <th>Prefix</th>
               <th>Kind</th>
               <th>Status</th>
+              <th>Limits</th>
               <th>Created</th>
               <th>Expires</th>
               <th>Last used</th>
@@ -354,6 +443,24 @@ function statusClass(status: TokenInfo["status"]): string {
                 <td>
                   <span class="badge {statusClass(token.status)}">{token.status}</span>
                 </td>
+                <td class="limits-cell">
+                  {#if token.scope}
+                    <div class="chips">
+                      {#each scopeChips(token.scope) as chip}<span class="chip">{chip}</span>{/each}
+                    </div>
+                    {#if budgetLine(token)}
+                      {const line = $derived(budgetLine(token))}
+                      <div class="budget" title={line?.text}>
+                        <div class="budget-bar"><div class={["budget-fill", { over: (line?.share ?? 0) >= 1 }]} style="width:{(line?.share ?? 0) * 100}%"></div></div>
+                        <span>{line?.text}</span>
+                      </div>
+                    {/if}
+                  {:else if token.parentId && tokens.find((p) => p.id === token.parentId)?.scope}
+                    <span class="faint">Parent's limits</span>
+                  {:else}
+                    <span class="faint">Unrestricted</span>
+                  {/if}
+                </td>
                 <td class="muted" title={formatDate(token.createdAt)}>{formatRelative(token.createdAt)}</td>
                 <td class="muted" title={token.expiresAt ? formatDate(token.expiresAt) : undefined}>
                   {token.expiresAt ? formatRelative(token.expiresAt) : "Never"}
@@ -361,6 +468,9 @@ function statusClass(status: TokenInfo["status"]): string {
                 <td class="muted">{token.lastUsedAt ? formatRelative(token.lastUsedAt) : "Never"}</td>
                 <td style="text-align:right">
                   <div style="display:inline-flex;gap:6px;justify-content:flex-end">
+                    <button class="btn btn-sm" onclick={() => (editingId === token.id ? (editingId = null) : startEdit(token))}>
+                      {editingId === token.id ? "Close" : "Edit"}
+                    </button>
                     {#if token.status === "active"}
                       <button
                         class="btn btn-sm"
@@ -396,6 +506,36 @@ function statusClass(status: TokenInfo["status"]): string {
                   </div>
                 </td>
               </tr>
+              {#if editingId === token.id}
+                <tr class="edit-row">
+                  <td colspan="9" class="edit-cell">
+                    <div class="edit-panel">
+                      <div class="form-row">
+                        <label class="field" style="flex:2">
+                          <span class="field-label">Name</span>
+                          <input class="input" maxlength="64" bind:value={editName} />
+                        </label>
+                        {#if token.kind !== "short_lived"}
+                          <label class="field" style="flex:1">
+                            <span class="field-label">Expiry · {token.expiresAt ? formatDate(token.expiresAt) : "never"}</span>
+                            <select class="select" bind:value={editExpiry}>
+                              {#each editExpiryOptions as option}<option value={option.value}>{option.label}</option>{/each}
+                            </select>
+                          </label>
+                        {/if}
+                      </div>
+                      <ScopeEditor bind:draft={editDraft} models={modelIds} upstreams={upstreamNames} />
+                      {#if token.parentId}
+                        <div class="faint" style="font-size:12px">This token is also bound by the limits of the token that minted it.</div>
+                      {/if}
+                      <div class="edit-actions">
+                        <button class="btn btn-sm btn-ghost" onclick={() => (editingId = null)}>Cancel</button>
+                        <button class="btn btn-sm btn-primary" onclick={() => saveEdit(token)} disabled={saving}>{saving ? "Saving…" : "Save changes"}</button>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              {/if}
             {/each}
           </tbody>
         </table>

@@ -20,6 +20,24 @@ export interface TokenInfo {
   lastUsedAt: number | null;
   kind: string;
   status: "active" | "expired" | "revoked";
+  parentId: string | null;
+  scope: TokenScope | null;
+  /** Budget use in the current window, when the token has a budget. */
+  usage?: { tokens: number; requests: number; since: number };
+}
+
+export interface TokenScope {
+  models?: string[];
+  upstreams?: string[];
+  endpoints?: string[];
+  budget?: {
+    tokens?: number;
+    requests?: number;
+    period: "hour" | "day" | "week" | "month" | "total";
+  };
+  rpm?: number;
+  maxOutputTokens?: number;
+  ips?: string[];
 }
 
 export interface TokenCreated {

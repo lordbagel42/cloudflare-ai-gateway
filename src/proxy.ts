@@ -8,6 +8,15 @@ import {
 import { clientLabel, randomId } from "./crypto";
 import type { Env, UpstreamConfig } from "./env";
 import { HttpError, jsonResponse } from "./http";
+import {
+  assertScopes,
+  clampOutput,
+  modelVisible,
+  type OwnedScope,
+  periodStart,
+  type ScopeEndpoint,
+} from "./scope";
+import type { AdmitCheck } from "./store";
 import { fetchUpstream, listAllModels, resolveUpstream } from "./upstreams";
 
 export interface ProxyContext {
@@ -20,6 +29,8 @@ export interface ProxyAuth {
   tokenName: string;
   userId: string;
   parentId?: string | null;
+  /** Scopes that limit this key; empty means unrestricted. */
+  scopes: OwnedScope[];
 }
 
 /** What a JSON request body says about reasoning and conversation size. */
@@ -67,6 +78,45 @@ export type InferenceKind =
   | "audio_speech"
   | "audio_translation"
   | "systemone";
+
+/** Applies a key's scopes (403) and its budgets and rate limits (429). */
+async function enforceScopes(
+  ctx: ProxyContext,
+  auth: ProxyAuth | null,
+  request: Request,
+  target: { endpoint: ScopeEndpoint; model: string | null; upstream: string },
+): Promise<void> {
+  if (!auth || auth.scopes.length === 0) return;
+  assertScopes(auth.scopes, {
+    ...target,
+    ip: request.headers.get("cf-connecting-ip"),
+  });
+  const now = Date.now();
+  const checks: AdmitCheck[] = [];
+  for (const { keyId, scope } of auth.scopes) {
+    if (!scope.rpm && !scope.budget) continue;
+    checks.push({
+      keyId,
+      rpm: scope.rpm,
+      budget: scope.budget && {
+        tokens: scope.budget.tokens,
+        requests: scope.budget.requests,
+        since: periodStart(scope.budget.period, now),
+      },
+    });
+  }
+  if (checks.length === 0 || !ctx.env.STATS) return;
+  const stub = ctx.env.STATS.get(ctx.env.STATS.idFromName("global"));
+  const result = await stub.admit(checks);
+  if (!result.ok) {
+    throw new HttpError(429, result.message, {
+      code: result.code,
+      headers: result.retryAfter
+        ? { "retry-after": String(result.retryAfter) }
+        : undefined,
+    });
+  }
+}
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 96 * 1024 * 1024;
@@ -384,13 +434,28 @@ export async function proxyJsonInference(
   }
   const model = typeof body.model === "string" ? body.model : null;
   const stream = body.stream === true;
-  const requestBytes = new TextEncoder().encode(text).byteLength;
   const resolved = await resolveUpstream(ctx.env, {
     model,
     upstreamName: options.upstreamName,
     audio: kind === "audio_speech",
   });
   const upstream = resolved.upstream;
+  await enforceScopes(ctx, auth, request, {
+    endpoint: kind,
+    model,
+    upstream: upstream.name,
+  });
+  const outputField =
+    kind === "responses"
+      ? "max_output_tokens"
+      : kind === "chat" || kind === "completion"
+        ? "max_tokens"
+        : null;
+  const forwarded =
+    outputField && clampOutput(auth.scopes, body, outputField)
+      ? JSON.stringify(body)
+      : text;
+  const requestBytes = new TextEncoder().encode(forwarded).byteLength;
   const headers = gatewayHeaders(request, upstream, requestId);
   headers.set("content-type", "application/json");
   const base: BaseFinalizeArgs = {
@@ -414,7 +479,7 @@ export async function proxyJsonInference(
     response = await fetchUpstream(ctx.env, upstream, gatewayPath, {
       method: "POST",
       headers,
-      body: text,
+      body: forwarded,
       signal: request.signal,
     });
   } catch (error) {
@@ -474,6 +539,11 @@ export async function proxyMultipartAudio(
     audio: true,
   });
   const upstream = resolved.upstream;
+  await enforceScopes(ctx, auth, request, {
+    endpoint: kind,
+    model,
+    upstream: upstream.name,
+  });
   const headers = gatewayHeaders(request, upstream, requestId);
   const base: BaseFinalizeArgs = {
     env: ctx.env,
@@ -547,6 +617,11 @@ export async function proxyNative(
     }
   }
   const { upstream } = await resolveUpstream(ctx.env, { model, upstreamName });
+  await enforceScopes(ctx, auth, request, {
+    endpoint: "native",
+    model,
+    upstream: upstream.name,
+  });
   const headers = gatewayHeaders(request, upstream, requestId);
   const base: BaseFinalizeArgs = {
     env: ctx.env,
@@ -589,6 +664,11 @@ export async function proxyModels(
   const requestId = randomId("req");
   const startedAt = performance.now();
   const models = await listAllModels(ctx.env);
+  if (auth.scopes.length > 0) {
+    models.data = models.data.filter((entry) =>
+      modelVisible(auth.scopes, entry.id, entry.upstream),
+    );
+  }
   const serialized = JSON.stringify(models);
   finalizeRequest({
     env: ctx.env,

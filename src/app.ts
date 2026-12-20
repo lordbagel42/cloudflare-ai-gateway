@@ -32,6 +32,7 @@ import {
   deleteOtherSessions,
   deletePasskey,
   deleteToken,
+  getTokenById,
   getUserByEmail,
   listPasskeys,
   listTokens,
@@ -60,6 +61,7 @@ import {
   proxyMultipartAudio,
   proxyNative,
 } from "./proxy";
+import { modelVisible, parseScope, periodStart } from "./scope";
 import {
   checkUpstreamHealth,
   getLiveMetrics,
@@ -103,15 +105,17 @@ function errorResponse(error: unknown): Response {
     const type =
       error.status === 401
         ? "authentication_error"
-        : error.status === 429
-          ? "rate_limit_error"
-          : error.status >= 500
-            ? "server_error"
-            : "invalid_request_error";
+        : error.status === 403
+          ? "permission_error"
+          : error.status === 429
+            ? "rate_limit_error"
+            : error.status >= 500
+              ? "server_error"
+              : "invalid_request_error";
     return jsonResponse(
       { error: { message: error.message, type, code: error.code } },
       error.status,
-      { "access-control-allow-origin": "*" },
+      { "access-control-allow-origin": "*", ...error.headers },
     );
   }
   console.error(
@@ -160,6 +164,7 @@ async function requireProxyAuth(
     tokenName: auth.token.name,
     userId: auth.userId,
     parentId: auth.token.parent_id,
+    scopes: auth.scopes,
   };
 }
 
@@ -246,6 +251,8 @@ add("get", "/health", async ({ request }) => {
         tokenId: auth.token.id,
         tokenName: auth.token.name,
         userId: auth.userId,
+        // Health probes are harmless and unrecorded, so scopes do not apply.
+        scopes: [],
       },
       request,
       { record: false },
@@ -481,7 +488,26 @@ add("get", "/api/tokens", async ({ request }) => {
   const env = appEnv(request);
   await requireSession(env, request);
   const rows = await listTokens(env);
-  return jsonResponse({ tokens: rows.map(tokenInfo) });
+  const tokens = rows.map(tokenInfo);
+  // Budget usage for the current window of each budgeted token.
+  const budgeted = tokens.flatMap((token) =>
+    token.scope?.budget
+      ? [{ keyId: token.id, since: periodStart(token.scope.budget.period) }]
+      : [],
+  );
+  const usage =
+    budgeted.length > 0 && env.STATS
+      ? await env.STATS.get(env.STATS.idFromName("global")).usage(budgeted)
+      : ({} as Record<string, { tokens: number; requests: number }>);
+  return jsonResponse({
+    tokens: tokens.map((token) => {
+      const used = usage[token.id];
+      const since = budgeted.find((b) => b.keyId === token.id)?.since;
+      return used && since !== undefined
+        ? { ...token, usage: { ...used, since } }
+        : token;
+    }),
+  });
 });
 add("post", "/api/tokens", async ({ request }) => {
   const env = appEnv(request);
@@ -503,6 +529,7 @@ add("post", "/api/tokens", async ({ request }) => {
     name,
     expiresAt,
     kind: "standard",
+    scope: parseScope(body.scope),
   });
   return jsonResponse({ token: created.token, tokenInfo: created.info }, 201);
 });
@@ -510,16 +537,47 @@ add("patch", "/api/tokens/:id", async ({ request, params }) => {
   const env = appEnv(request);
   await requireSession(env, request);
   const body = await readJsonObject(request);
-  const fields: { name?: string; revoked_at?: number | null } = {};
+  const fields: Parameters<typeof updateToken>[2] = {};
   const name = stringField(body, "name", { maxLength: 64 });
   if (name !== undefined) fields.name = name;
   if (typeof body.revoked === "boolean") {
     fields.revoked_at = body.revoked ? Date.now() : null;
   }
-  if (fields.name === undefined && fields.revoked_at === undefined) {
-    throw new HttpError(400, "Provide name or revoked to update", {
-      code: "invalid_field",
-    });
+  if ("scope" in body) {
+    const scope = parseScope(body.scope);
+    fields.scope = scope ? JSON.stringify(scope) : null;
+  }
+  if ("expiresAt" in body) {
+    const value = body.expiresAt;
+    if (value === null) {
+      fields.expires_at = null;
+    } else if (
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      value > 0
+    ) {
+      fields.expires_at = Math.floor(value);
+    } else {
+      throw new HttpError(400, "expiresAt must be a timestamp in ms or null", {
+        code: "invalid_field",
+      });
+    }
+  }
+  if (Object.keys(fields).length === 0) {
+    throw new HttpError(
+      400,
+      "Provide name, revoked, scope, or expiresAt to update",
+      { code: "invalid_field" },
+    );
+  }
+  if (fields.expires_at !== undefined) {
+    const current = await getTokenById(env, params.id ?? "");
+    // A short-lived token never outlives the token that minted it.
+    if (current?.parent_id) {
+      throw new HttpError(400, "Short-lived token expiry cannot be changed", {
+        code: "invalid_field",
+      });
+    }
   }
   const row = await updateToken(env, params.id ?? "", fields);
   if (!row) {
@@ -585,6 +643,7 @@ add("post", "/api/tokens/short-lived", async ({ request }) => {
     expiresAt,
     kind: "short_lived",
     parentId: parent?.id ?? null,
+    scope: parseScope(body.scope),
   });
   return jsonResponse(
     {
@@ -701,7 +760,7 @@ add("get", "/v1/models", async ({ request }) => {
 });
 add("get", "/v1/models/*", async ({ request }) => {
   const env = appEnv(request);
-  await requireProxyAuth(env, request);
+  const auth = await requireProxyAuth(env, request);
   const pathname = new URL(request.url).pathname;
   let id: string;
   try {
@@ -716,7 +775,7 @@ add("get", "/v1/models/*", async ({ request }) => {
   }
   const list = await listAllModels(env);
   const found = list.data.find((model) => model.id === id);
-  if (!found) {
+  if (!found || !modelVisible(auth.scopes, found.id, found.upstream)) {
     throw new HttpError(404, `Model not found: ${id}`, {
       code: "model_not_found",
     });

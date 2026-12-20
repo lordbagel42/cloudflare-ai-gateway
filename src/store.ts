@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import type { RequestRecord } from "./analytics";
-import { SCHEMA as AUTH_SCHEMA, type SqlResult, type SqlValue } from "./db";
+import {
+  AUTH_MIGRATIONS,
+  SCHEMA as AUTH_SCHEMA,
+  type SqlResult,
+  type SqlValue,
+} from "./db";
 import type { Env } from "./env";
 import {
   collectLogs,
@@ -16,6 +21,16 @@ import {
   type StatsResponse,
 } from "./stats";
 
+export interface AdmitCheck {
+  keyId: string;
+  rpm?: number;
+  budget?: { tokens?: number; requests?: number; since: number };
+}
+
+export type AdmitResult =
+  | { ok: true }
+  | { ok: false; code: string; message: string; retryAfter?: number };
+
 const RETENTION_MS = 180 * 86_400_000;
 const CACHE_TTL_MS = 15_000;
 
@@ -24,6 +39,17 @@ export class AuthStore extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(AUTH_SCHEMA);
+    for (const [table, column, type] of AUTH_MIGRATIONS) {
+      const columns = ctx.storage.sql
+        .exec(`PRAGMA table_info(${table})`)
+        .toArray()
+        .map((row) => String(row.name));
+      if (!columns.includes(column)) {
+        ctx.storage.sql.exec(
+          `ALTER TABLE ${table} ADD COLUMN ${column} ${type}`,
+        );
+      }
+    }
   }
 
   query(sql: string, params: SqlValue[]): SqlResult {
@@ -38,6 +64,7 @@ export class StatsStore extends DurableObject<Env> {
   private cache = new Map<string, { at: number; value: StatsResponse }>();
   private lastPrune = 0;
   private priceCache: Record<string, Price> | null = null;
+  private rateWindows = new Map<string, number[]>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -103,6 +130,85 @@ export class StatsStore extends DurableObject<Env> {
     this.priceCache = null;
     this.cache.clear();
     return this.getPrices();
+  }
+
+  /** Tokens and requests a key (and any key it minted) used since a time. */
+  usage(
+    items: Array<{ keyId: string; since: number }>,
+  ): Record<string, { tokens: number; requests: number }> {
+    const result: Record<string, { tokens: number; requests: number }> = {};
+    for (const { keyId, since } of items) {
+      const [row] = this.exec(
+        `SELECT COALESCE(SUM(t), 0) AS t, COALESCE(SUM(n), 0) AS n FROM (
+           SELECT SUM(total_tokens) AS t, COUNT(*) AS n FROM requests WHERE key_id = ? AND ts >= ?
+           UNION ALL
+           SELECT SUM(total_tokens), COUNT(*) FROM requests WHERE parent_key_id = ? AND ts >= ?
+         )`,
+        keyId,
+        since,
+        keyId,
+        since,
+      );
+      result[keyId] = {
+        tokens: Number(row?.t ?? 0),
+        requests: Number(row?.n ?? 0),
+      };
+    }
+    return result;
+  }
+
+  /**
+   * Admits one request against every budget and rate limit that applies to
+   * it. Budgets count finished requests, so a burst can overshoot slightly.
+   */
+  admit(checks: AdmitCheck[]): AdmitResult {
+    const now = Date.now();
+    for (const check of checks) {
+      if (!check.budget) continue;
+      const used = this.usage([
+        { keyId: check.keyId, since: check.budget.since },
+      ])[check.keyId] ?? { tokens: 0, requests: 0 };
+      if (
+        check.budget.tokens !== undefined &&
+        used.tokens >= check.budget.tokens
+      ) {
+        return {
+          ok: false,
+          code: "token_budget_exceeded",
+          message: `Token budget used: ${used.tokens} of ${check.budget.tokens}`,
+        };
+      }
+      if (
+        check.budget.requests !== undefined &&
+        used.requests >= check.budget.requests
+      ) {
+        return {
+          ok: false,
+          code: "request_budget_exceeded",
+          message: `Request budget used: ${used.requests} of ${check.budget.requests}`,
+        };
+      }
+    }
+    const windows: number[][] = [];
+    for (const check of checks) {
+      if (!check.rpm) continue;
+      const recent = (this.rateWindows.get(check.keyId) ?? []).filter(
+        (t) => now - t < 60_000,
+      );
+      this.rateWindows.set(check.keyId, recent);
+      if (recent.length >= check.rpm) {
+        const oldest = recent[0] ?? now;
+        return {
+          ok: false,
+          code: "rate_limited",
+          message: `Rate limit: ${check.rpm} requests per minute`,
+          retryAfter: Math.max(1, Math.ceil((oldest + 60_000 - now) / 1000)),
+        };
+      }
+      windows.push(recent);
+    }
+    for (const window of windows) window.push(now);
+    return { ok: true };
   }
 
   stats(options: StatsOptions = {}): StatsResponse {

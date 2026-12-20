@@ -1607,3 +1607,131 @@ p {
   font-family: var(--mono);
   color: var(--text-muted);
 }
+
+.scope-toggle {
+  display: block;
+  margin-top: 12px;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.scope-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.chip-toggle {
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.chip-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chip-toggle.on {
+  border-color: #0070f3;
+  color: var(--text);
+  background: rgba(0, 112, 243, 0.14);
+}
+
+.scope-grid {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 16px;
+}
+
+.scope-grid fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 6px 12px;
+  margin-top: 4px;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.check input {
+  accent-color: #0070f3;
+}
+
+.scope-limits > .field {
+  flex: 1;
+}
+
+.limits-cell {
+  max-width: 280px;
+}
+
+.limits-cell .chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.budget {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.budget-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+
+.budget-fill {
+  height: 100%;
+  background: #0070f3;
+}
+
+.budget-fill.over {
+  background: #ff6166;
+}
+
+.edit-cell {
+  background: var(--panel-2);
+}
+
+.edit-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 6px 0 4px;
+}
+
+.edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 760px) {
+  .scope-grid {
+    grid-template-columns: 1fr;
+  }
+}
