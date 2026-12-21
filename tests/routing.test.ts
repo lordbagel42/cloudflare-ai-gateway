@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RequestRecord } from "../src/analytics";
 import { defaultUpstream, findUpstream, parseUpstreams } from "../src/env";
+import { gatewayHeaders, responseHeaders } from "../src/proxy";
 import {
   collectLogs,
   collectStats,
@@ -222,5 +223,40 @@ describe("stats helpers", () => {
     expect(logs.total).toBe(1);
     expect(logs.rows.map((r) => r.requestId)).toEqual(["req_d"]);
     expect(logs.facets.models).toEqual(["m1"]);
+  });
+});
+
+describe("proxy headers", () => {
+  it("forwards X-Conversation-Id both ways and keeps credentials private", () => {
+    const request = new Request("https://ai.raygen.dev/v1/chat/completions", {
+      headers: {
+        authorization: "Bearer secret",
+        "content-type": "application/json",
+        "x-conversation-id":
+          "glimmer-persistent-0123456789abcdef0123456789abcdef",
+        "x-session-id": "fx-1",
+      },
+    });
+    const sent = gatewayHeaders(
+      request,
+      { name: "legion", url: "http://legion:8001" },
+      "req_1",
+    );
+    expect(sent.get("x-conversation-id")).toBe(
+      "glimmer-persistent-0123456789abcdef0123456789abcdef",
+    );
+    expect(sent.get("authorization")).toBeNull();
+    expect(sent.get("x-session-id")).toBeNull();
+
+    const upstream = new Headers({
+      "x-conversation-id": "glimmer-persistent-ffff",
+      "set-cookie": "a=b",
+    });
+    const returned = responseHeaders(upstream, "req_1", "legion");
+    expect(returned.get("x-conversation-id")).toBe("glimmer-persistent-ffff");
+    expect(returned.get("access-control-expose-headers")).toContain(
+      "x-conversation-id",
+    );
+    expect(returned.get("set-cookie")).toBeNull();
   });
 });

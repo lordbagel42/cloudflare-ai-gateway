@@ -728,6 +728,50 @@ export const openApiSpec = {
         },
       },
     },
+    "/v1/stream": {
+      get: {
+        tags: ["Native"],
+        summary: "llama.cpp stream replay",
+        description:
+          "Replays a streamed chat completion from a byte offset. Send X-Conversation-Id on the chat request, or use the X-Conversation-Id the response returns. Use model or upstream to reach the host that served it.",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "conv_id",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+          },
+          { name: "from", in: "query", schema: { type: "integer" } },
+          { name: "model", in: "query", schema: { type: "string" } },
+          { name: "upstream", in: "query", schema: { type: "string" } },
+        ],
+        responses: {
+          "200": { description: "Server-sent events from the byte offset" },
+          "401": errorResponse,
+          "404": errorResponse,
+        },
+      },
+      delete: {
+        tags: ["Native"],
+        summary: "Stop a replayable stream",
+        security: inferenceSecurity,
+        parameters: [
+          {
+            name: "conv_id",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+          },
+          { name: "model", in: "query", schema: { type: "string" } },
+          { name: "upstream", in: "query", schema: { type: "string" } },
+        ],
+        responses: {
+          "204": { description: "Stopped" },
+          "401": errorResponse,
+        },
+      },
+    },
     "/slots/{id}": {
       get: {
         tags: ["Native"],

@@ -1178,6 +1178,7 @@ const NATIVE_ROOT_PATHS = [
   "/rerank",
   "/inference",
   "/load",
+  "/v1/stream",
 ];
 
 for (const path of NATIVE_ROOT_PATHS) {

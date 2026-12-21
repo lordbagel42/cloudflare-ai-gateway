@@ -390,6 +390,13 @@ curl https://ai.raygen.dev/api/tokens/short-lived \
   -d '{"name":"ephemeral-worker","ttlSeconds":3600}'
 ```
 
+Chat requests forward `X-Conversation-Id` to the model host, and the host's
+`X-Conversation-Id` reply header comes back. llama.cpp uses that ID to buffer a
+stream: `GET /v1/stream?conv_id=<id>&from=<bytes>&model=<model>` resumes it
+after a dropped connection, and `DELETE /v1/stream?conv_id=<id>&model=<model>`
+stops it. Glimmer's Persistent mode (`"reasoning_effort": "persistent"`)
+returns a fresh turn ID in that header when the request has none.
+
 `/health` is unauthenticated and proxies the default upstream's llama.cpp
 health check (`?upstream=<name>` selects another upstream). Every other
 inference and native route requires an API token.

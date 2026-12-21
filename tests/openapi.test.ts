@@ -16,6 +16,7 @@ describe("OpenAPI spec", () => {
       "/slots",
       "/metrics",
       "/tokenize",
+      "/v1/stream",
       "/api/tokens",
       "/api/tokens/short-lived",
       "/api/auth/passkeys/login/options",

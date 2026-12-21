@@ -291,16 +291,23 @@ async function sendUpstream(
   }
 }
 
-function gatewayHeaders(
+/** Request headers the model host reads: llama.cpp keys stream replay by X-Conversation-Id. */
+const FORWARDED_REQUEST_HEADERS = [
+  "content-type",
+  "accept",
+  "x-conversation-id",
+];
+
+export function gatewayHeaders(
   request: Request,
   upstream: UpstreamConfig,
   requestId: string,
 ): Headers {
   const headers = new Headers();
-  const contentType = request.headers.get("content-type");
-  if (contentType) headers.set("content-type", contentType);
-  const accept = request.headers.get("accept");
-  if (accept) headers.set("accept", accept);
+  for (const name of FORWARDED_REQUEST_HEADERS) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
   headers.set("x-gateway-request-id", requestId);
   if (upstream.headers) {
     for (const [name, value] of Object.entries(upstream.headers)) {
@@ -318,9 +325,10 @@ const FORWARDED_RESPONSE_HEADERS = [
   "cache-control",
   "retry-after",
   "x-audio-duration",
+  "x-conversation-id",
 ];
 
-function responseHeaders(
+export function responseHeaders(
   upstreamHeaders: Headers,
   requestId: string,
   upstreamName: string,
@@ -333,6 +341,10 @@ function responseHeaders(
   headers.set("x-gateway-request-id", requestId);
   headers.set("x-gateway-upstream", upstreamName);
   headers.set("access-control-allow-origin", "*");
+  headers.set(
+    "access-control-expose-headers",
+    "x-conversation-id, x-gateway-request-id, x-gateway-trace-id",
+  );
   return headers;
 }
 

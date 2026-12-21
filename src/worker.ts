@@ -36,7 +36,7 @@ const CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "access-control-allow-headers":
-    "Authorization, Content-Type, X-API-Key, X-Gateway-Upstream, Traceparent, Tracestate, X-Session-Id",
+    "Authorization, Content-Type, X-API-Key, X-Gateway-Upstream, Traceparent, Tracestate, X-Session-Id, X-Conversation-Id",
   "access-control-max-age": "86400",
 };
 
