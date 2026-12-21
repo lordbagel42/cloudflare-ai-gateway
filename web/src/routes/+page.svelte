@@ -7,6 +7,7 @@ import {
   formatNumber,
   formatRelative,
   formatTokens,
+  formatUsd,
   type StatsGroup,
   type StatsResponse,
   type UpstreamStatus,
@@ -58,6 +59,7 @@ onDestroy(() => {
 });
 
 const times = $derived(stats?.series.map((p) => p.t) ?? []);
+const priced = $derived(Object.keys(stats?.prices ?? {}).length > 0);
 
 function tps(group: StatsGroup): string {
   return group.avgTokensPerSec === null ? "—" : group.avgTokensPerSec.toFixed(1);
@@ -73,7 +75,7 @@ function tps(group: StatsGroup): string {
     <div>
       <h1 class="page-title">Overview</h1>
       <p class="page-subtitle">
-        Requests, tokens, latency, and GPU time across every private upstream.
+        Requests, tokens, cost, latency, and GPU time across every private upstream.
       </p>
     </div>
     <div class="header-actions">
@@ -97,7 +99,7 @@ function tps(group: StatsGroup): string {
   {#if upstreams.length > 0}
     <div class="upstream-mini-grid">
       {#each upstreams as upstream}
-        <a class="upstream-mini" href="/upstreams">
+        <a class="upstream-mini" href="/settings/upstreams">
           <span class={upstream.health.ok ? "dot" : "dot err"}></span>
           <div style="min-width:0;flex:1">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -164,11 +166,17 @@ function tps(group: StatsGroup): string {
         <div class="stat-value">{stats.summary.busyMs > 0 ? fmt.duration(stats.summary.busyMs) : "—"}</div>
         <div class="stat-foot"><span>Summed request duration</span></div>
       </div>
-      <div class="stat-card">
-        <div class="stat-top"><span>Peak concurrency</span><span class="stat-icon"><Icon name="overview" size={15} /></span></div>
-        <div class="stat-value">{stats.summary.peakConcurrency}</div>
-        <div class="stat-foot"><span>{fmt.percent(stats.summary.streamRate)} streamed</span><span class="sep">·</span><span>{stats.summary.uniqueModels} {stats.summary.uniqueModels === 1 ? "model" : "models"}</span></div>
-      </div>
+      <a class="stat-card stat-card-link" href={priced ? "/analytics#cost" : "/settings/pricing"}>
+        <div class="stat-top"><span>Cost equivalent</span><span class="stat-icon"><Icon name="tokens" size={15} /></span></div>
+        <div class="stat-value">{priced ? formatUsd(stats.summary.costUsd) : "—"}</div>
+        <div class="stat-foot">
+          {#if !priced}
+            <span style="color:var(--accent)">Set prices to see cost</span>
+          {:else if stats.summary.requests > 0}
+            <span>{formatUsd(stats.summary.costUsd / stats.summary.requests)} per request</span>
+          {:else}<span>No traffic</span>{/if}
+        </div>
+      </a>
     </div>
 
     <h2 class="section-title">Live</h2>
@@ -184,20 +192,14 @@ function tps(group: StatsGroup): string {
       </div>
       <div class="card chart-card">
         <div class="card-header">
-          <div><div class="card-title">Time to first token</div><div class="card-subtitle">Median and p95 per bucket</div></div>
-          <div class="chart-figure">{formatMs(stats.summary.p50TtftMs)}<small>p50</small></div>
+          <div><div class="card-title">Cost equivalent by model</div><div class="card-subtitle">What this traffic would cost at your prices</div></div>
+          <div class="chart-figure">{priced ? formatUsd(stats.summary.costUsd) : "—"}<small>{priced ? "total" : "no prices set"}</small></div>
         </div>
-        <TimeChart
-          label="Time to first token"
-          mode="line"
-          {times}
-          bucketMs={stats.bucketMs}
-          format={fmt.ms}
-          series={[
-            { label: "p50", color: "#0070f3", values: stats.series.map((p) => p.p50TtftMs) },
-            { label: "p95", color: "#bf7af0", dashed: true, values: stats.series.map((p) => p.p95TtftMs) },
-          ]}
-        />
+        {#if priced}
+          <TimeChart label="Cost equivalent by model" {times} bucketMs={stats.bucketMs} format={fmt.usd} series={stackSeries(stats.stacks.model, "cost")} />
+        {:else}
+          <div class="empty"><strong>No prices set</strong><a href="/settings/pricing">Set a price per million tokens</a> for each model to see what this traffic would cost.</div>
+        {/if}
       </div>
       <div class="card chart-card">
         <div class="card-header">
@@ -224,7 +226,7 @@ function tps(group: StatsGroup): string {
       </div>
     </div>
 
-    {#each [{ title: "Models", subtitle: "Usage by routed model", rows: stats.models, empty: "No model traffic yet" }, { title: "API tokens", subtitle: "Usage by gateway token", rows: stats.keys, empty: "No token usage yet" }] as table}
+    {#each [{ title: "Models", subtitle: "Usage by routed model", rows: stats.models, empty: "No model traffic yet" }, { title: "API keys", subtitle: "Usage by API key", rows: stats.keys, empty: "No API key usage yet" }] as table}
       <div class="card card-flush">
         <div class="card-header" style="padding:18px 20px 0;margin-bottom:10px">
           <div><div class="card-title">{table.title}</div><div class="card-subtitle">{table.subtitle}</div></div>
@@ -244,6 +246,7 @@ function tps(group: StatsGroup): string {
                   <th class="num hide-mobile">P50 duration</th>
                   <th class="num">P50 TTFT</th>
                   <th class="num hide-mobile">Busy</th>
+                  {#if priced}<th class="num">Cost</th>{/if}
                   <th class="num hide-mobile">Last used</th>
                 </tr>
               </thead>
@@ -258,6 +261,7 @@ function tps(group: StatsGroup): string {
                     <td class="num hide-mobile">{formatMs(row.p50Ms)}</td>
                     <td class="num">{formatMs(row.p50TtftMs)}</td>
                     <td class="num hide-mobile">{fmt.duration(row.busyMs)}</td>
+                    {#if priced}<td class="num">{formatUsd(row.costUsd)}</td>{/if}
                     <td class="num hide-mobile muted">{formatRelative(row.lastTs)}</td>
                   </tr>
                 {/each}

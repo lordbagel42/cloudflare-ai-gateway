@@ -31,7 +31,11 @@ function toggle(list: string[], value: string): string[] {
 <div class="scope-editor">
   <label class="check observe-grant">
     <input type="checkbox" bind:checked={draft.observability} />
-    <span><strong>Can read logs, runs, traces, and stats</strong> <span class="faint">· for the gw CLI, the MCP server, and debugging agents. Includes captured prompts and audio.</span></span>
+    <span><strong>Reads logs</strong> <span class="faint">· logs, runs, traces, and stats for the gw CLI, the MCP server, and debugging agents. Includes captured prompts and audio.</span></span>
+  </label>
+  <label class="check observe-grant">
+    <input type="checkbox" bind:checked={draft.admin} />
+    <span><strong>Admin</strong> <span class="faint">· also manages API keys and prices, as gw tokens and gw prices do. Treat this key like your password.</span></span>
   </label>
   <label class="field">
     <span class="field-label">Reports metrics as host <span class="faint">· for gw agent on a model machine, such as legion; leave empty otherwise</span></span>

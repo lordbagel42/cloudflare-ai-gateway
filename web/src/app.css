@@ -293,6 +293,121 @@ p {
   max-width: 680px;
 }
 
+.settings-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 32px;
+  align-items: start;
+}
+
+.settings-nav {
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-link {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 14px;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.settings-link svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.settings-link-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.settings-link small {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.settings-link:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.settings-link[aria-current="page"] {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.settings-content {
+  min-width: 0;
+}
+
+.settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.pane-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.pane-title {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.pane-subtitle {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  max-width: 640px;
+}
+
+@media (max-width: 860px) {
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+
+  .settings-link {
+    flex-shrink: 0;
+    align-items: center;
+  }
+
+  .settings-link small {
+    display: none;
+  }
+
+  .settings-link svg {
+    margin-top: 0;
+  }
+}
+
 .header-actions {
   display: flex;
   align-items: center;
@@ -523,6 +638,16 @@ p {
   padding: 20px 24px;
   min-width: 0;
   background: var(--panel);
+}
+
+a.stat-card-link {
+  color: inherit;
+  text-decoration: none;
+  transition: background 120ms;
+}
+
+a.stat-card-link:hover {
+  background: #111;
 }
 
 .stat-top {
@@ -1436,46 +1561,6 @@ p {
   margin-bottom: 6px;
 }
 
-.price-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 260px;
-  overflow-y: auto;
-}
-
-.price-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  align-items: center;
-  font-size: 12px;
-}
-
-.price-model {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.price-head {
-  color: var(--text-faint);
-  font-size: 11px;
-}
-
-.price-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-  font-size: 11px;
-}
-
-.price-actions .muted {
-  flex: 1;
-  color: var(--text-faint);
-}
-
 @media (max-width: 640px) {
   .split-lists {
     grid-template-columns: 1fr;
@@ -1746,4 +1831,81 @@ p {
 
 .observe-grant input {
   margin-top: 3px;
+}
+
+.tab-end {
+  margin-left: auto;
+}
+
+.tab.tab-end svg {
+  margin-right: 6px;
+  vertical-align: -2px;
+}
+
+.stat-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 720px) {
+  .stat-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.price-model {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.price-input {
+  width: 76px;
+  text-align: right;
+  font-family: var(--mono);
+}
+
+.row-invalid .price-input {
+  border-color: var(--red);
+}
+
+.price-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.price-add .input {
+  max-width: 320px;
+}
+
+.connect-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.code-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.code-line code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 12px;
+  scrollbar-width: none;
 }

@@ -292,7 +292,7 @@ function statusClass(status: TokenInfo["status"]): string {
     <div class="card" style="border-color: var(--border-strong)">
       <div class="card-header" style="margin-bottom:10px">
         <div>
-          <div class="card-title">Token created: {created.tokenInfo.name}</div>
+          <div class="card-title">Key created: {created.tokenInfo.name}</div>
           <div class="card-subtitle">
             Copy it now. It will not be shown again.
           </div>
@@ -321,10 +321,9 @@ function statusClass(status: TokenInfo["status"]): string {
     <div class="card" style={createLimits ? "grid-column: 1 / -1" : ""}>
       <div class="card-header">
         <div>
-          <div class="card-title">Create API token</div>
-          <div class="card-subtitle">Long-lived credential for clients and scripts</div>
+          <div class="card-title">Create an API key</div>
+          <div class="card-subtitle">For a client, script, or agent</div>
         </div>
-        <Icon name="key" size={16} />
       </div>
       <form class="form-row" onsubmit={handleCreate}>
         <label class="field" style="flex:2">
@@ -361,12 +360,11 @@ function statusClass(status: TokenInfo["status"]): string {
     <div class="card">
       <div class="card-header">
         <div>
-          <div class="card-title">Mint short-lived token</div>
+          <div class="card-title">Mint a short-lived key</div>
           <div class="card-subtitle">
             Also available to API clients at <span class="mono">POST /api/tokens/short-lived</span>
           </div>
         </div>
-        <Icon name="clock" size={16} />
       </div>
       <form class="form-row" onsubmit={handleShortLived}>
         <label class="field" style="flex:2">
@@ -413,7 +411,7 @@ function statusClass(status: TokenInfo["status"]): string {
     <div class="card-header" style="padding: 18px 20px 12px; margin-bottom: 0; border-bottom: 1px solid var(--border)">
       <div>
         <div class="card-title">All API keys</div>
-        <div class="card-subtitle">{tokens.length} token{tokens.length === 1 ? "" : "s"}</div>
+        <div class="card-subtitle">{tokens.length} key{tokens.length === 1 ? "" : "s"}</div>
       </div>
       <button class="btn btn-sm" onclick={() => load()}>
         <Icon name="refresh" size={13} />

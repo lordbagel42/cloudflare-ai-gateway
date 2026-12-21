@@ -113,6 +113,7 @@ function pretty(text: string | null): string {
 }
 
 const rows = $derived(data?.rows ?? []);
+const showCost = $derived(rows.some((row) => row.costUsd > 0));
 const selected = $derived(rows.find((row) => row.requestId === selectedId) ?? null);
 const active = $derived(FILTERS.filter((name) => filters[name]).length);
 const hasTokens = $derived((data?.series ?? []).some((p) => p.inputTokens + p.outputTokens > 0));
@@ -275,7 +276,7 @@ async function copy(text: string) {
               <thead>
                 <tr>
                   <th>Time</th><th>Status</th><th>Model</th><th class="hide-mobile">Upstream</th>
-                  <th class="num">Usage</th><th class="num">Duration</th><th class="hide-mobile">Token</th>
+                  <th class="num">Usage</th>{#if showCost}<th class="num">Cost</th>{/if}<th class="num">Duration</th><th class="hide-mobile">Token</th>
                 </tr>
               </thead>
               <tbody>
@@ -289,6 +290,7 @@ async function copy(text: string) {
                     </td>
                     <td class="hide-mobile" style="font-size:12px">{row.upstream}</td>
                     <td class="num">{usage(row)}</td>
+                    {#if showCost}<td class="num">{row.costUsd > 0 ? formatUsd(row.costUsd) : "—"}</td>{/if}
                     <td class="num">
                       <div>{formatMs(row.ms)}</div>
                       {#if row.ttftMs !== null}<div class="faint" style="font-size:10.5px">ttft {formatMs(row.ttftMs)}</div>{/if}

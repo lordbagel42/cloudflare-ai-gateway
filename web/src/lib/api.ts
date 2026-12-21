@@ -40,6 +40,8 @@ export interface TokenScope {
   ips?: string[];
   /** Grant: read logs, runs, traces, and stats (gw CLI, MCP). */
   observability?: boolean;
+  /** Grant: manage API keys and prices (gw tokens, gw prices); includes observability. */
+  admin?: boolean;
   /** Grant: report system metrics (gw agent) as this host. */
   host?: string;
 }
@@ -359,6 +361,7 @@ export interface RunRow {
   outputTokens: number;
   cachedTokens: number;
   errors: number;
+  costUsd: number;
   status: "active" | "idle";
 }
 
@@ -376,6 +379,7 @@ export interface RunsResponse {
     outputTokens: number;
     cachedTokens: number;
     errors: number;
+    costUsd: number;
     avgSteps: number;
     avgDurationMs: number;
   };

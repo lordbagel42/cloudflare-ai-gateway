@@ -8,6 +8,7 @@ import {
   formatNumber,
   formatRelative,
   formatTokens,
+  formatUsd,
   type RunDetail,
   type RunRow,
   type RunStep,
@@ -20,6 +21,7 @@ import TimeChart from "#lib/components/TimeChart.svelte";
 import { setRange, timeRange } from "#lib/range.svelte";
 
 let list = $state<RunsResponse | null>(null);
+const runCost = $derived((list?.runs ?? []).some((run) => run.costUsd > 0));
 let detail = $state<RunDetail | null>(null);
 let runId = $state<string | null>(null);
 let q = $state("");
@@ -239,12 +241,12 @@ function statusClass(status: number): string {
       <div class="stat-card">
         <div class="stat-top"><span>Steps</span><span class="stat-icon"><Icon name="activity" size={15} /></span></div>
         <div class="stat-value">{detail.run.steps}</div>
-        <div class="stat-foot"><span>{detail.run.turns} {detail.run.turns === 1 ? "turn" : "turns"}</span>{#if detail.run.errors > 0}<span class="sep">·</span><span style="color:var(--red)">{detail.run.errors} failed</span>{/if}</div>
+        <div class="stat-foot"><span>{detail.run.turns} {detail.run.turns === 1 ? "turn" : "turns"}</span><span class="sep">·</span><span>{detail.run.toolCalls} tool calls</span>{#if detail.run.errors > 0}<span class="sep">·</span><span style="color:var(--red)">{detail.run.errors} failed</span>{/if}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-top"><span>Tool calls</span><span class="stat-icon"><Icon name="zap" size={15} /></span></div>
-        <div class="stat-value">{detail.run.toolCalls}</div>
-        <div class="stat-foot"><span>{detail.tools.length} tools offered</span></div>
+        <div class="stat-top"><span>Cost equivalent</span><span class="stat-icon"><Icon name="tokens" size={15} /></span></div>
+        <div class="stat-value">{detail.run.costUsd > 0 ? formatUsd(detail.run.costUsd) : "—"}</div>
+        <div class="stat-foot">{#if detail.run.costUsd > 0}<span>{formatUsd(detail.run.costUsd / Math.max(1, detail.run.steps))} per step</span>{:else}<a href="/settings/pricing">Set prices to see cost</a>{/if}</div>
       </div>
       <div class="stat-card">
         <div class="stat-top"><span>Tokens</span><span class="stat-icon"><Icon name="tokens" size={15} /></span></div>
@@ -335,7 +337,7 @@ function statusClass(status: number): string {
             <span class="mono" style="font-size:12px">{step.model ?? step.path}</span>
             <span class="faint step-meta">
               {formatMs(step.ms)}{#if step.ttftMs !== null} · ttft {formatMs(step.ttftMs)}{/if}
-              · {formatNumber(step.inputTokens)} in{#if step.cachedTokens > 0} ({formatNumber(step.cachedTokens)} cached){/if} · {formatNumber(step.outputTokens)} out
+              · {formatNumber(step.inputTokens)} in{#if step.cachedTokens > 0} ({formatNumber(step.cachedTokens)} cached){/if} · {formatNumber(step.outputTokens)} out{step.costUsd > 0 ? ` · ${formatUsd(step.costUsd)}` : ""}
               {#if step.tokensPerSec} · {step.tokensPerSec.toFixed(1)} tok/s{/if}
               {#if step.stopReason} · {step.stopReason}{/if}
             </span>
@@ -387,12 +389,12 @@ function statusClass(status: number): string {
       <div class="stat-card">
         <div class="stat-top"><span>Steps</span><span class="stat-icon"><Icon name="overview" size={15} /></span></div>
         <div class="stat-value">{formatNumber(list.summary.steps)}</div>
-        <div class="stat-foot"><span>{list.summary.avgSteps.toFixed(1)} per run</span></div>
+        <div class="stat-foot"><span>{list.summary.avgSteps.toFixed(1)} per run</span><span class="sep">·</span><span>{formatNumber(list.summary.toolCalls)} tool calls</span></div>
       </div>
       <div class="stat-card">
-        <div class="stat-top"><span>Tool calls</span><span class="stat-icon"><Icon name="zap" size={15} /></span></div>
-        <div class="stat-value">{formatNumber(list.summary.toolCalls)}</div>
-        <div class="stat-foot"><span>Requested by models</span></div>
+        <div class="stat-top"><span>Cost equivalent</span><span class="stat-icon"><Icon name="tokens" size={15} /></span></div>
+        <div class="stat-value">{list.summary.costUsd > 0 ? formatUsd(list.summary.costUsd) : "—"}</div>
+        <div class="stat-foot">{#if list.summary.costUsd > 0}<span>{formatUsd(list.summary.costUsd / Math.max(1, list.summary.runs))} per run</span>{:else}<a href="/settings/pricing">Set prices to see cost</a>{/if}</div>
       </div>
       <div class="stat-card">
         <div class="stat-top"><span>Tokens</span><span class="stat-icon"><Icon name="tokens" size={15} /></span></div>
@@ -443,7 +445,7 @@ function statusClass(status: number): string {
               <tr>
                 <th>Run</th><th>Status</th><th class="hide-mobile">Client</th>
                 <th class="num">Steps</th><th class="num hide-mobile">Turns</th><th class="num">Tools</th>
-                <th class="num">Tokens</th><th class="num hide-mobile">Duration</th><th class="num">Last</th>
+                <th class="num">Tokens</th>{#if runCost}<th class="num">Cost</th>{/if}<th class="num hide-mobile">Duration</th><th class="num">Last</th>
               </tr>
             </thead>
             <tbody>
@@ -459,6 +461,7 @@ function statusClass(status: number): string {
                   <td class="num hide-mobile">{run.turns}</td>
                   <td class="num">{run.toolCalls}</td>
                   <td class="num">{formatTokens(run.inputTokens)} → {formatTokens(run.outputTokens)}</td>
+                  {#if runCost}<td class="num">{run.costUsd > 0 ? formatUsd(run.costUsd) : "—"}</td>{/if}
                   <td class="num hide-mobile">{fmt.duration(run.durationMs)}</td>
                   <td class="num muted" title={formatDate(run.lastAt)}>{formatRelative(run.lastAt)}</td>
                 </tr>

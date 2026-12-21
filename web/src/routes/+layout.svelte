@@ -33,17 +33,18 @@ async function handleSignOut() {
   }
 }
 
+// Watch the gateway, then dig into single requests; everything you change
+// lives under Settings.
 const navItems = [
   { href: "/", label: "Overview" },
-  { href: "/runs", label: "Agent Runs" },
   { href: "/analytics", label: "Analytics" },
+  { href: "/hosts", label: "Hosts" },
+  { href: "/runs", label: "Agent Runs" },
   { href: "/logs", label: "Logs" },
   { href: "/traces", label: "Traces" },
-  { href: "/hosts", label: "Hosts" },
-  { href: "/tokens", label: "Tokens" },
-  { href: "/upstreams", label: "Upstreams" },
-  { href: "/account", label: "Account" },
 ];
+const current = (href: string) =>
+  href === "/" ? pathname === "/" : pathname.startsWith(href);
 </script>
 
 <svelte:head>
@@ -91,11 +92,18 @@ const navItems = [
           <a
             class="tab"
             href={item.href}
-            aria-current={pathname === item.href ? "page" : undefined}
+            aria-current={current(item.href) ? "page" : undefined}
           >
             <span>{item.label}</span>
           </a>
         {/each}
+        <a
+          class="tab tab-end"
+          href="/settings/keys"
+          aria-current={current("/settings") ? "page" : undefined}
+        >
+          <span><Icon name="settings" size={14} />Settings</span>
+        </a>
       </nav>
     </header>
 

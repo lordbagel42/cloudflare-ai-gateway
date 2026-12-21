@@ -9,7 +9,6 @@ import {
   formatRelative,
   formatTokens,
   formatUsd,
-  type Price,
   type StatsGroup,
   type StatsResponse,
 } from "#lib/api";
@@ -68,46 +67,6 @@ const modelColor = $derived.by(() => {
 
 function bars(groups: StatsGroup[], detail?: (g: StatsGroup) => string): BarItem[] {
   return groups.map((g) => ({ label: g.key, value: g.requests, detail: detail?.(g) }));
-}
-
-let editingPrices = $state(false);
-let priceDraft = $state<Record<string, { input: string; cached: string; output: string }>>({});
-let savingPrices = $state(false);
-
-function openPrices() {
-  if (!stats) return;
-  const models = new Set([...stats.models.map((m) => m.key), ...Object.keys(stats.prices)]);
-  models.delete("(none)");
-  const draft: typeof priceDraft = {};
-  for (const model of [...models].sort()) {
-    const p = stats.prices[model];
-    draft[model] = {
-      input: p ? String(p.input) : "",
-      cached: p ? String(p.cached) : "",
-      output: p ? String(p.output) : "",
-    };
-  }
-  priceDraft = draft;
-  editingPrices = true;
-}
-
-async function savePrices() {
-  savingPrices = true;
-  const prices: Record<string, Price> = {};
-  for (const [model, d] of Object.entries(priceDraft)) {
-    if (!d.input && !d.cached && !d.output) continue;
-    const input = Number(d.input) || 0;
-    prices[model] = { input, cached: d.cached === "" ? input : Number(d.cached) || 0, output: Number(d.output) || 0 };
-  }
-  try {
-    await api("/api/prices", { method: "PUT", body: JSON.stringify({ prices }) });
-    editingPrices = false;
-    await load();
-  } catch (err) {
-    error = err instanceof ApiError ? err.message : "Could not save prices.";
-  } finally {
-    savingPrices = false;
-  }
 }
 
 const costByModel = $derived(
@@ -282,38 +241,17 @@ const errorPct = (g: StatsGroup) =>
       </div>
     </div>
 
-    <h2 class="section-title">Agents and cost</h2>
+    <h2 class="section-title" id="cost">Agents and cost</h2>
     <div class="grid-2">
       <div class="card chart-card">
         <div class="card-header">
           <div><div class="card-title">Cost equivalent by model</div><div class="card-subtitle">What this traffic would cost at the prices you set</div></div>
           <div class="chart-head-actions">
             <div class="chart-figure">{priced ? formatUsd(stats.summary.costUsd) : "—"}<small>{priced ? "equivalent" : "no prices set"}</small></div>
-            <button class="btn btn-sm" onclick={openPrices}>Prices</button>
+            <a class="btn btn-sm" href="/settings/pricing">Prices</a>
           </div>
         </div>
-        {#if editingPrices}
-          <div class="price-editor">
-            <div class="price-row price-head"><span>Model</span><span>Input</span><span>Cached</span><span>Output</span></div>
-            {#each Object.keys(priceDraft) as model}
-              <div class="price-row">
-                <span class="mono price-model" title={model}>{model}</span>
-                <input class="input input-sm" inputmode="decimal" placeholder="0" aria-label="{model} input price" bind:value={priceDraft[model].input} />
-                <input class="input input-sm" inputmode="decimal" placeholder="= input" aria-label="{model} cached price" bind:value={priceDraft[model].cached} />
-                <input class="input input-sm" inputmode="decimal" placeholder="0" aria-label="{model} output price" bind:value={priceDraft[model].output} />
-              </div>
-            {:else}
-              <div class="chart-empty static">No models yet</div>
-            {/each}
-            <div class="price-actions">
-              <span class="muted">USD per million tokens. Empty rows are free.</span>
-              <button class="btn btn-sm" onclick={() => (editingPrices = false)}>Cancel</button>
-              <button class="btn btn-sm btn-primary" onclick={savePrices} disabled={savingPrices}>Save</button>
-            </div>
-          </div>
-        {:else}
           <TimeChart label="Cost equivalent by model" {times} bucketMs={stats.bucketMs} format={fmt.usd} series={stackSeries(stats.stacks.model, "cost")} />
-        {/if}
       </div>
       <div class="card chart-card">
         <div class="card-header">
