@@ -4,7 +4,9 @@ import type { SqlExec, SqlValue } from "./pg";
 import {
   type BodyReader,
   num,
+  pricedRequests,
   rangeConfig,
+  round,
   rowToRecent,
   type StatsRecent,
 } from "./stats";
@@ -138,6 +140,8 @@ export interface RunRow {
   outputTokens: number;
   cachedTokens: number;
   errors: number;
+  /** Cost equivalent at the configured per-model prices. */
+  costUsd: number;
   status: "active" | "idle";
 }
 
@@ -162,6 +166,7 @@ export interface RunsResponse {
     outputTokens: number;
     cachedTokens: number;
     errors: number;
+    costUsd: number;
     avgSteps: number;
     avgDurationMs: number;
   };
@@ -186,7 +191,7 @@ const RUN_COLUMNS = `run_id,
   SUM(tool_calls) AS tc,
   MAX(session) AS session, MAX(parent_session) AS parent_session,
   MAX(run_name) AS run_name, MIN(title) AS title, MAX(key_name) AS key_name, MAX(client) AS client,
-  string_agg(DISTINCT model, ',') AS models`;
+  string_agg(DISTINCT model, ',') AS models, SUM(cost) AS cost`;
 
 function toRunRow(row: Json, now: number): RunRow {
   const startedAt = num(row.started);
@@ -212,6 +217,7 @@ function toRunRow(row: Json, now: number): RunRow {
     outputTokens: num(row.o),
     cachedTokens: num(row.c),
     errors: num(row.e),
+    costUsd: round(num(row.cost), 6),
     status: now - lastAt < ACTIVE_MS ? "active" : "idle",
   };
 }
@@ -241,7 +247,7 @@ export async function collectRuns(
   const inRange = `SELECT DISTINCT run_id FROM requests WHERE ${where.join(" AND ")}`;
   const all = (
     await exec(
-      `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id IN (${inRange}) GROUP BY run_id ORDER BY last DESC`,
+      `SELECT ${RUN_COLUMNS} FROM (${pricedRequests(`run_id IN (${inRange})`)}) r GROUP BY run_id ORDER BY last DESC`,
       ...bindings,
     )
   ).map((row) => toRunRow(row, now));
@@ -313,6 +319,10 @@ export async function collectRuns(
       outputTokens: sum((run) => run.outputTokens),
       cachedTokens: sum((run) => run.cachedTokens),
       errors: sum((run) => run.errors),
+      costUsd: round(
+        sum((run) => run.costUsd),
+        6,
+      ),
       avgSteps: all.length ? steps / all.length : 0,
       avgDurationMs: all.length ? sum((run) => run.durationMs) / all.length : 0,
     },
@@ -587,13 +597,13 @@ export async function collectRun(
   now = Date.now(),
 ): Promise<RunDetail | null> {
   const [summary] = await exec(
-    `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id = ? GROUP BY run_id`,
+    `SELECT ${RUN_COLUMNS} FROM (${pricedRequests("run_id = ?")}) r GROUP BY run_id`,
     runId,
   );
   if (!summary) return null;
   const run = toRunRow(summary, now);
   const rows = await exec(
-    "SELECT * FROM requests WHERE run_id = ? ORDER BY ts - ms, id",
+    `${pricedRequests("run_id = ?")} ORDER BY ts - ms, id`,
     runId,
   );
   const bodies = await Promise.all(
@@ -722,7 +732,7 @@ export async function collectRun(
   const children = run.session
     ? (
         await exec(
-          `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id IN (SELECT DISTINCT run_id FROM requests WHERE parent_session = ? AND key_id IS NOT DISTINCT FROM ?::text AND run_id IS NOT NULL) GROUP BY run_id ORDER BY started`,
+          `SELECT ${RUN_COLUMNS} FROM (${pricedRequests("run_id IN (SELECT DISTINCT run_id FROM requests WHERE parent_session = ? AND key_id IS NOT DISTINCT FROM ?::text AND run_id IS NOT NULL)")}) r GROUP BY run_id ORDER BY started`,
           run.session,
           keyId as SqlValue,
         )
@@ -737,10 +747,7 @@ export async function collectPayload(
   readBody: BodyReader,
   requestId: string,
 ) {
-  const [row] = await exec(
-    "SELECT * FROM requests WHERE request_id = ?",
-    requestId,
-  );
+  const [row] = await exec(pricedRequests("request_id = ?"), requestId);
   if (!row) return null;
   return {
     request: rowToRecent(row),

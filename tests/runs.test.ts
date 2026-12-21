@@ -50,6 +50,7 @@ async function record(
       requestBytes: 1,
       responseBytes: 1,
       authKind: "api_key",
+      model: typeof body.model === "string" ? body.model : null,
       messages: Array.isArray(body.messages) ? body.messages.length : null,
       run,
       capture: {
@@ -149,6 +150,26 @@ describe("agent runs", () => {
     // The resent assistant turn is not shown again.
     expect(second?.input.map((m) => m.role)).toEqual(["tool"]);
     expect(second?.output?.content).toBe("a.txt exists");
+  });
+
+  it("prices each step and the run at the model's configured rates", async () => {
+    const store = await memoryStore();
+    await store.exec(
+      "INSERT INTO prices (model, input, cached, output) VALUES ('glimmer', 10, 1, 50)",
+    );
+    const body = { model: "glimmer", messages: [system, user] };
+    await record(store, {}, body, callSse, Date.now() - 5000);
+
+    const { runs, summary } = await collectRuns(store.exec, { range: "1h" });
+    // 10 input and 5 output tokens: (10 × $10 + 5 × $50) / 1M.
+    expect(runs[0]?.costUsd).toBeCloseTo(0.00035, 9);
+    expect(summary.costUsd).toBeCloseTo(0.00035, 9);
+    const detail = await collectRun(
+      store.exec,
+      bodyReader(store.bucket),
+      runs[0]?.runId ?? "",
+    );
+    expect(detail?.steps[0]?.costUsd).toBeCloseTo(0.00035, 9);
   });
 
   it("joins a step whose record arrives after a later step's", async () => {

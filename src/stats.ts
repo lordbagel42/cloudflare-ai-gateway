@@ -608,7 +608,7 @@ const EDGES = {
 };
 
 /** Matching requests with their cost at the configured prices. */
-function pricedRequests(where: string): string {
+export function pricedRequests(where: string): string {
   return `SELECT q.*,
       COALESCE(((q.input_tokens - LEAST(q.cached_tokens, q.input_tokens)) * p.input
         + LEAST(q.cached_tokens, q.input_tokens) * p.cached
