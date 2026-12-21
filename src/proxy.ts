@@ -25,7 +25,7 @@ import {
   periodStart,
   type ScopeEndpoint,
 } from "./scope";
-import type { AdmitCheck } from "./store";
+import { type AdmitCheck, admit } from "./store";
 import { type Span, type Trace, traceOf } from "./trace";
 import {
   discoverModels,
@@ -132,9 +132,8 @@ async function checkScopes(
       },
     });
   }
-  if (checks.length === 0 || !ctx.env.STATS) return;
-  const stub = ctx.env.STATS.get(ctx.env.STATS.idFromName("global"));
-  const result = await stub.admit(checks);
+  if (checks.length === 0) return;
+  const result = await admit(ctx.env, checks);
   if (!result.ok) {
     throw new HttpError(429, result.message, {
       code: result.code,
@@ -152,8 +151,8 @@ const EMPTY_METER: MeterResult = {
 };
 
 /**
- * Captured bodies are cut at this many characters so a record stays well
- * under the Durable Object RPC limit.
+ * Captured bodies are cut at this many characters so storing and reading
+ * them back stays cheap in Worker memory and CPU.
  */
 const MAX_CAPTURE_CHARS = 3_000_000;
 /** Credentials are the only request headers left out of captures. */

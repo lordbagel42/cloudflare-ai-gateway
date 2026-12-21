@@ -1,9 +1,10 @@
 // System metrics pushed by `gw agent` on each model host: CPU, memory, GPUs
 // (utilization, VRAM, temperature, power), disk, network, and the processes
-// using the most memory. Stored in StatsStore for 30 days.
+// using the most memory. Charted values are kept for 30 days; the full
+// report only for each host's latest sample.
 
 import { HttpError } from "./http";
-import type { SqlExec } from "./stats";
+import type { SqlExec } from "./pg";
 
 export const HOST_RETENTION_MS = 30 * 86_400_000;
 /** Samples closer together than this are dropped, to bound storage writes. */
@@ -54,26 +55,30 @@ export interface HostSample {
 }
 
 export const HOSTS_SCHEMA = `CREATE TABLE IF NOT EXISTS host_samples (
-  ts INTEGER NOT NULL,
+  ts BIGINT NOT NULL,
   host TEXT NOT NULL,
-  cpu REAL,
-  load1 REAL,
-  cpu_temp REAL,
-  mem_used REAL,
-  mem_total REAL,
-  swap_used REAL,
-  gpu_util REAL,
-  vram_used REAL,
-  vram_total REAL,
-  gpu_temp REAL,
-  gpu_power REAL,
-  disk_used REAL,
-  disk_total REAL,
-  net_rx REAL,
-  net_tx REAL,
-  data TEXT NOT NULL
+  cpu DOUBLE PRECISION,
+  load1 DOUBLE PRECISION,
+  cpu_temp DOUBLE PRECISION,
+  mem_used DOUBLE PRECISION,
+  mem_total DOUBLE PRECISION,
+  swap_used DOUBLE PRECISION,
+  gpu_util DOUBLE PRECISION,
+  vram_used DOUBLE PRECISION,
+  vram_total DOUBLE PRECISION,
+  gpu_temp DOUBLE PRECISION,
+  gpu_power DOUBLE PRECISION,
+  disk_used DOUBLE PRECISION,
+  disk_total DOUBLE PRECISION,
+  net_rx DOUBLE PRECISION,
+  net_tx DOUBLE PRECISION
 );
-CREATE INDEX IF NOT EXISTS host_samples_host ON host_samples (host, ts);`;
+CREATE INDEX IF NOT EXISTS host_samples_host ON host_samples (host, ts);
+CREATE TABLE IF NOT EXISTS hosts (
+  host TEXT PRIMARY KEY,
+  ts BIGINT NOT NULL,
+  data TEXT NOT NULL
+);`;
 
 function bad(message: string): never {
   throw new HttpError(400, message, { code: "invalid_sample" });
@@ -150,14 +155,15 @@ const max = (values: Array<number | null>) => {
   return present.length ? Math.max(...present) : null;
 };
 
-export function insertSample(exec: SqlExec, sample: HostSample): void {
-  exec(
-    `INSERT INTO host_samples (ts, host, cpu, load1, cpu_temp, mem_used, mem_total,
-      swap_used, gpu_util, vram_used, vram_total, gpu_temp, gpu_power,
-      disk_used, disk_total, net_rx, net_tx, data)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    sample.ts,
-    sample.host,
+/**
+ * Stores one `gw agent` report; false when it came within MIN_SAMPLE_GAP_MS
+ * of the host's last one.
+ */
+export async function insertSample(
+  exec: SqlExec,
+  sample: HostSample,
+): Promise<boolean> {
+  const values = [
     sample.cpu,
     sample.load1,
     sample.cpuTemp,
@@ -173,8 +179,25 @@ export function insertSample(exec: SqlExec, sample: HostSample): void {
     sample.diskTotal,
     sample.netRx,
     sample.netTx,
+  ];
+  const stored = await exec(
+    `WITH latest AS (
+       INSERT INTO hosts (host, ts, data) VALUES (?, ?, ?)
+       ON CONFLICT (host) DO UPDATE SET ts = excluded.ts, data = excluded.data
+       WHERE hosts.ts <= excluded.ts - ${MIN_SAMPLE_GAP_MS}
+       RETURNING host, ts
+     )
+     INSERT INTO host_samples (host, ts, cpu, load1, cpu_temp, mem_used, mem_total,
+       swap_used, gpu_util, vram_used, vram_total, gpu_temp, gpu_power,
+       disk_used, disk_total, net_rx, net_tx)
+     SELECT host, ts, ${values.map(() => "?::float8").join(", ")} FROM latest
+     RETURNING 1`,
+    sample.host,
+    sample.ts,
     JSON.stringify(sample),
+    ...values,
   );
+  return stored.length > 0;
 }
 
 /** Finer buckets than request analytics, since samples arrive every 30 s. */
@@ -226,10 +249,10 @@ export interface HostsResponse {
   hosts: HostReport[];
 }
 
-export function collectHosts(
+export async function collectHosts(
   exec: SqlExec,
   options: { range?: string; host?: string } = {},
-): HostsResponse {
+): Promise<HostsResponse> {
   const now = Date.now();
   const asked = options.range === "all" ? "30d" : options.range;
   const name = asked && Object.hasOwn(RANGES, asked) ? asked : "1h";
@@ -240,38 +263,40 @@ export function collectHosts(
   const count = Math.floor((now - first) / bucketMs) + 1;
   const times = Array.from({ length: count }, (_, i) => first + i * bucketMs);
 
-  const latestRows = exec(
-    `SELECT host, MAX(ts) AS ts, data FROM host_samples
-     WHERE ts >= ? ${options.host ? "AND host = ?" : ""} GROUP BY host ORDER BY host`,
+  const hostFilter = options.host ? "AND host = ?" : "";
+  const hostParams = options.host ? [options.host] : [];
+  const latestRows = await exec(
+    `SELECT host, ts, data FROM hosts WHERE ts >= ? ${hostFilter} ORDER BY host`,
     now - HOST_RETENTION_MS,
-    ...(options.host ? [options.host] : []),
+    ...hostParams,
   );
   const columns = Object.entries(SERIES)
-    .map(([key, column]) => `AVG(${column}) AS ${key}`)
+    .map(([key, column]) => `AVG(${column}) AS "${key}"`)
     .concat(
       PEAKS.map(
-        (key) => `MAX(${SERIES[key as keyof typeof SERIES]}) AS ${key}Max`,
+        (key) => `MAX(${SERIES[key as keyof typeof SERIES]}) AS "${key}Max"`,
       ),
     )
     .join(", ");
+  const bucketRows = await exec(
+    `SELECT host, (ts - ?) / ? AS bucket, COUNT(*) AS n, ${columns}
+     FROM host_samples WHERE ts >= ? ${hostFilter} GROUP BY 1, 2`,
+    first,
+    bucketMs,
+    first,
+    ...hostParams,
+  );
 
+  const keys = [...Object.keys(SERIES), ...PEAKS.map((key) => `${key}Max`)];
   const hosts: HostReport[] = latestRows.map((row) => {
     const host = String(row.host);
-    const rows = exec(
-      `SELECT CAST((ts - ?) / ? AS INTEGER) AS bucket, COUNT(*) AS n, ${columns}
-       FROM host_samples WHERE host = ? AND ts >= ? GROUP BY bucket`,
-      first,
-      bucketMs,
-      host,
-      first,
-    );
     const series = {} as HostSeries;
-    const keys = [...Object.keys(SERIES), ...PEAKS.map((key) => `${key}Max`)];
     for (const key of keys) {
       series[key as keyof HostSeries] = new Array(count).fill(null);
     }
     let samples = 0;
-    for (const bucket of rows) {
+    for (const bucket of bucketRows) {
+      if (bucket.host !== host) continue;
       const index = Number(bucket.bucket);
       if (index < 0 || index >= count) continue;
       samples += Number(bucket.n);

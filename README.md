@@ -7,14 +7,16 @@ only make outbound Cloudflare Tunnel connections; the Worker reaches them
 through Workers VPC service bindings.
 
 Built with Elysia 2 (AOT-compiled routes), a SvelteKit dashboard, Scalar
-OpenAPI docs, SQLite Durable Objects, and Workers Analytics Engine.
+OpenAPI docs, Neon Postgres through Hyperdrive, R2, and Workers Analytics
+Engine.
 
 ```diagram
 ┌──────────────┐  Bearer token   ┌─────────────────────────────┐
 │ SDK / curl / │ ──────────────▶ │  ai.raygen.dev (Worker)     │
 │ web UI       │ ◀────────────── │  Elysia 2 + Svelte UI       │
-└──────────────┘   SSE / JSON    │  DO: users, passkeys, tokens│
-                                 │  DO: request analytics      │
+└──────────────┘   SSE / JSON    │  Postgres: users, tokens,   │
+                                 │  analytics, runs, traces    │
+                                 │  R2: captured bodies, audio │
                                  └──────────────┬──────────────┘
                                                 │ Workers VPC binding
                                                 │ (private, no public DNS)
@@ -59,8 +61,8 @@ OpenAPI docs, SQLite Durable Objects, and Workers Analytics Engine.
 - **Analytics and capture**: every request's metadata (status, latency, TTFT,
   tokens, tokens/sec, cached tokens, audio seconds, upstream, model, token,
   endpoint, errors) plus its full request headers (minus credentials),
-  request body, and response body, in a SQLite Durable Object. Workers
-  Analytics Engine and console logs get metadata only.
+  request body, and response body, in Postgres and R2. Workers Analytics
+  Engine and console logs get metadata only.
 - **Agent Runs**: chat and Responses requests are grouped into agent sessions
   with every step's new messages, reasoning, output, tool calls with arguments
   and results, timing, and tokens. See [Agent Runs](#agent-runs).
@@ -79,12 +81,18 @@ Requires Node 22+, Bun (for the Elysia AOT build plugin), and pnpm.
 pnpm install
 cp .dev.vars.example .dev.vars
 # Point UPSTREAMS in .dev.vars at local llama.cpp servers (or the mock below).
+neon env pull   # writes the Neon branch's DATABASE_URL_UNPOOLED to .env.local
 pnpm dev
 ```
 
 `pnpm dev` builds the SvelteKit UI, builds the Worker with Elysia's AOT plugin
-(`dist/worker.js`), and starts `wrangler dev` on `http://localhost:8787` using
-local D1/Durable Object/Analytics Engine state.
+(`dist/worker.js`), and starts `wrangler dev` on `http://localhost:8787`
+through `scripts/dev.ts`, which points the local Hyperdrive binding at the
+Neon branch in `.env.local`. Without `.env.local` it uses the
+`localConnectionString` in `wrangler.jsonc`, a local Postgres such as
+`docker run -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ai_gateway postgres:17`.
+R2 and Analytics Engine use local state. The tables are created on first use. Tests run against an
+in-process Postgres (PGlite), so they need no container.
 
 A mock upstream that implements the llama.cpp, whisper, and TTS endpoints is in
 `.amp/in/orb-backup/mock-upstream.mjs` (not committed):
@@ -108,10 +116,41 @@ Checks: `pnpm check` runs Biome, `tsc --noEmit`, `svelte-check`, and Vitest.
 
 ### 1. Storage
 
-Nothing to create. Users, passkeys, sessions, and tokens live in the `AuthStore`
-SQLite Durable Object, and request analytics in `StatsStore`; both create their
-tables on first use. (D1 is not used, so the account's D1 database limit does
-not apply.)
+Users, passkeys, sessions, tokens, request metadata, runs, traces, and host
+metrics live in a Neon Postgres database, reached through Hyperdrive. The
+Worker creates its tables on first use. Captured request and response bodies
+are too big for Neon's free 1 GB, so they go to the R2 bucket
+`ai-gateway-audio` with the audio, one object per request.
+
+The Neon project is `quiet-dust-64484474` (`ai-gateway`, branch `production`),
+linked in `.neon` and declared in `neon.ts`. The Hyperdrive config
+`ai-gateway-neon` connects to its direct URL with caching off, so a revoked
+token stops working at once. To recreate it:
+
+```sh
+neon env pull && . ./.env.local
+pnpm exec wrangler hyperdrive create ai-gateway-neon --caching-disabled \
+  --connection-string "$DATABASE_URL_UNPOOLED"
+```
+
+#### Moving off the Durable Objects
+
+Before Postgres, everything lived in the `AuthStore` and `StatsStore` SQLite
+Durable Objects. They stay deployed until their data is copied:
+
+```sh
+openssl rand -hex 32 | tee /dev/stderr | pnpm exec wrangler secret put IMPORT_TOKEN
+# Repeat with each returned cursor until it is null.
+curl -X POST -H "x-import-token: $IMPORT_TOKEN" \
+  "https://ai.raygen.dev/api/admin/import?cursor="
+pnpm exec wrangler secret delete IMPORT_TOKEN
+```
+
+The import copies users, passkeys, sessions, tokens, prices, requests, spans,
+and host samples into Postgres, and captured bodies into R2. It skips rows it
+already copied, so it is safe to repeat. After it finishes, delete the
+Durable Object classes and `src/legacy.ts` in a release whose `migrations`
+entry lists them under `deleted_classes`.
 
 ### Current deployment
 
@@ -370,10 +409,13 @@ refusal as their error type.
 
 Records go to:
 
-- `StatsStore` Durable Object (SQLite) backing `/api/stats`, `/api/logs`,
-  `/api/runs`, and the dashboard (180-day retention for metadata and captured
-  bodies, 15-second aggregate cache). `GET /api/logs/{requestId}` returns one
-  request's captured headers and bodies.
+- Postgres backing `/api/stats`, `/api/logs`, `/api/runs`, `/api/traces`,
+  and the dashboard. Request metadata is kept 180 days and trace spans 30
+  days. Each dashboard view is one SQL query that aggregates in the
+  database, so the Worker stays within its CPU limit.
+- R2 for captured headers and bodies (`bodies/{requestId}`, 180 days).
+  `GET /api/logs/{requestId}` returns one request's captured headers and
+  bodies.
 - Workers Analytics Engine dataset `ai_gateway_requests` (index: token id;
   blobs: token name, upstream, method, path, endpoint kind, model, client,
   error, auth kind; doubles: status, ms, ttft, input/output/total tokens,
@@ -460,7 +502,7 @@ teaches an agent the debugging workflow.
 
 ```
 src/
-  worker.ts       Worker entry: request context, CORS preflight, StatsStore export
+  worker.ts       Worker entry: request context, CORS preflight, legacy Durable Objects
   app.ts          Elysia 2 route definitions (built with AOT plugin)
   auth.ts         password, sessions, tokens, rate limiting
   passkeys.ts     WebAuthn registration and authentication
@@ -473,9 +515,11 @@ src/
   mcp.ts          MCP server over the read API
   upstreams.ts    VPC fetch, model discovery/routing, health probes
   analytics.ts    usage/TTFT/audio extraction and record writing
-  stats.ts        analytics aggregation and SQL helpers
-  store.ts        AuthStore and StatsStore Durable Objects
+  stats.ts        request schema, SQL aggregation, captured bodies in R2
+  store.ts        recording, budgets, rate limits, prices, retention
   db.ts           auth schema and queries (users, passkeys, sessions, tokens)
+  pg.ts           Postgres client through Hyperdrive, schema creation
+  legacy.ts       one-time import from the old Durable Objects
   env.ts          Env and UPSTREAMS parsing
   openapi.ts      OpenAPI 3.1 spec
   docs.ts         Scalar HTML page
@@ -486,7 +530,7 @@ skills/           Amp skill for debugging with gw
 scripts/build-worker.ts  Bun + Elysia AOT build for workerd
 scripts/build-cli.ts     Bun build of the gw CLI
 tests/            Vitest unit tests
-wrangler.jsonc    Worker, assets, Durable Objects, Analytics Engine, VPC bindings
+wrangler.jsonc    Worker, assets, Hyperdrive, R2, Analytics Engine, VPC bindings
 ```
 
 ## Notes

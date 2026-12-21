@@ -402,12 +402,11 @@ function clientIpFromRequest(request: Request): string {
   );
 }
 
-/** True when the presented setup token matches the SETUP_TOKEN secret. */
-export async function setupTokenMatches(
-  env: Env,
-  presented: string | undefined,
+/** True when the presented value matches a secret such as SETUP_TOKEN. */
+export async function secretMatches(
+  expected: string | undefined,
+  presented: string | null | undefined,
 ): Promise<boolean> {
-  const expected = env.SETUP_TOKEN;
   if (!expected || !presented) return false;
   const [a, b] = await Promise.all([sha256Hex(presented), sha256Hex(expected)]);
   return timingSafeEqual(encoder.encode(a), encoder.encode(b));

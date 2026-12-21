@@ -18,8 +18,8 @@ import {
   logoutSession,
   recordFailedLogin,
   type SessionAuth,
+  secretMatches,
   sessionCookieHeader,
-  setupTokenMatches,
   shortLivedMaxTtlSeconds,
   tokenInfo,
   validateEmail,
@@ -49,8 +49,9 @@ import {
 import { scalarHtml } from "./docs";
 import type { Env } from "./env";
 import { defaultUpstream } from "./env";
-import { parseSample } from "./hosts";
+import { collectHosts, insertSample, parseSample } from "./hosts";
 import { HttpError, jsonResponse, readJsonObject, stringField } from "./http";
+import { importBatch } from "./legacy";
 import { handleMcp } from "./mcp";
 import { openApiSpec } from "./openapi";
 import {
@@ -60,6 +61,7 @@ import {
   verifyPasskeyAuthentication,
   verifyPasskeyRegistration,
 } from "./passkeys";
+import { sqlExec } from "./pg";
 import {
   type InferenceKind,
   type ProxyAuth,
@@ -71,6 +73,7 @@ import {
   proxyTranscriptionStream,
   recordRejected,
 } from "./proxy";
+import { collectPayload, collectRun, collectRuns } from "./runs";
 import {
   canObserve,
   ipAllowed,
@@ -79,7 +82,10 @@ import {
   periodStart,
   reportingHost,
 } from "./scope";
+import { bodyReader, collectLogs, collectStats } from "./stats";
+import { bodies, getPrices, keyUsage, resetStats, setPrices } from "./store";
 import { spansFromOtlp, traceOf } from "./trace";
+import { collectTrace, collectTraces, insertSpans } from "./traces";
 import {
   checkUpstreamHealth,
   getLiveMetrics,
@@ -391,7 +397,9 @@ add("get", "/api/auth/status", async ({ request }) => {
 add("post", "/api/auth/setup", async ({ request }) => {
   const env = appEnv(request);
   const body = await readJsonObject(request);
-  if (!(await setupTokenMatches(env, stringField(body, "setupToken")))) {
+  if (
+    !(await secretMatches(env.SETUP_TOKEN, stringField(body, "setupToken")))
+  ) {
     throw new HttpError(
       403,
       env.SETUP_TOKEN
@@ -584,10 +592,7 @@ add("get", "/api/tokens", async ({ request }) => {
       ? [{ keyId: token.id, since: periodStart(token.scope.budget.period) }]
       : [],
   );
-  const usage =
-    budgeted.length > 0 && env.STATS
-      ? await env.STATS.get(env.STATS.idFromName("global")).usage(budgeted)
-      : ({} as Record<string, { tokens: number; requests: number }>);
+  const usage = await keyUsage(env, budgeted);
   return jsonResponse({
     tokens: tokens.map((token) => {
       const used = usage[token.id];
@@ -750,8 +755,7 @@ add("get", "/api/stats", async ({ request }) => {
   await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   const limitRaw = Number(params.get("limit"));
-  const stub = env.STATS.get(env.STATS.idFromName("global"));
-  const result = await stub.stats({
+  const result = await collectStats(sqlExec(env), {
     range: params.get("range") ?? undefined,
     keyId: params.get("keyId") || undefined,
     model: params.get("model") || undefined,
@@ -765,9 +769,8 @@ add("get", "/api/logs", async ({ request }) => {
   await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   const text = (name: string) => params.get(name) || undefined;
-  const stub = env.STATS.get(env.STATS.idFromName("global"));
   return jsonResponse(
-    await stub.logs({
+    await collectLogs(sqlExec(env), {
       range: text("range"),
       q: text("q"),
       status: text("status"),
@@ -788,10 +791,10 @@ add("get", "/api/logs/*", async ({ request }) => {
   // /api/logs/{id}/audio/{part} streams audio stored in R2.
   const [rawId = "", audioSegment, part] = rest.split("/");
   const id = pathId(rawId);
-  const result = await env.STATS.get(env.STATS.idFromName("global")).payload(
-    id,
-  );
-  if (!result) throw new HttpError(404, "Request not found");
+  const exec = sqlExec(env);
+  const payload = await collectPayload(exec, bodyReader(bodies(env)), id);
+  if (!payload) throw new HttpError(404, "Request not found");
+  const result = { ...payload, trace: await collectTrace(exec, id) };
   if (audioSegment === "audio") {
     const stored = result.request.audio.find(
       (item) => item.part === (part || "request"),
@@ -811,7 +814,7 @@ add("get", "/api/runs", async ({ request }) => {
   await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   return jsonResponse(
-    await env.STATS.get(env.STATS.idFromName("global")).runs({
+    await collectRuns(sqlExec(env), {
       range: params.get("range") || undefined,
       q: params.get("q") || undefined,
       key: params.get("key") || undefined,
@@ -823,7 +826,7 @@ add("get", "/api/runs/*", async ({ request }) => {
   const env = appEnv(request);
   await requireObserver(env, request);
   const id = pathId(new URL(request.url).pathname.slice("/api/runs/".length));
-  const result = await env.STATS.get(env.STATS.idFromName("global")).run(id);
+  const result = await collectRun(sqlExec(env), bodyReader(bodies(env)), id);
   if (!result) throw new HttpError(404, "Run not found");
   return jsonResponse(result);
 });
@@ -832,7 +835,7 @@ add("get", "/api/traces", async ({ request }) => {
   await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   return jsonResponse(
-    await env.STATS.get(env.STATS.idFromName("global")).traces({
+    await collectTraces(sqlExec(env), {
       range: params.get("range") || undefined,
       q: params.get("q") || undefined,
       service: params.get("service") || undefined,
@@ -846,7 +849,7 @@ add("get", "/api/traces/*", async ({ request }) => {
   const env = appEnv(request);
   await requireObserver(env, request);
   const id = pathId(new URL(request.url).pathname.slice("/api/traces/".length));
-  const result = await env.STATS.get(env.STATS.idFromName("global")).trace(id);
+  const result = await collectTrace(sqlExec(env), id);
   if (!result) throw new HttpError(404, "Trace not found");
   return jsonResponse(result);
 });
@@ -854,16 +857,29 @@ add("delete", "/api/stats", async ({ request }) => {
   const env = appEnv(request);
   await requireSession(env, request);
   assertSameOrigin(request);
-  const stub = env.STATS.get(env.STATS.idFromName("global"));
-  const removed = await stub.reset();
+  const removed = await resetStats(env);
   waitUntilForRequest(request, clearAudio(env));
   return jsonResponse({ removed });
+});
+// One-time copy of the old Durable Object storage into Postgres and R2.
+// Call repeatedly with the returned cursor until it is null.
+add("post", "/api/admin/import", async ({ request }) => {
+  const env = appEnv(request);
+  if (
+    !(await secretMatches(
+      env.IMPORT_TOKEN,
+      request.headers.get("x-import-token"),
+    ))
+  ) {
+    throw new HttpError(403, "Import is disabled or the token is wrong");
+  }
+  const cursor = new URL(request.url).searchParams.get("cursor");
+  return jsonResponse(await importBatch(env, cursor));
 });
 add("get", "/api/prices", async ({ request }) => {
   const env = appEnv(request);
   await requireSession(env, request);
-  const stub = env.STATS.get(env.STATS.idFromName("global"));
-  return jsonResponse({ prices: await stub.getPrices() });
+  return jsonResponse({ prices: await getPrices(env) });
 });
 add("put", "/api/prices", async ({ request }) => {
   const env = appEnv(request);
@@ -898,8 +914,7 @@ add("put", "/api/prices", async ({ request }) => {
       output: rate("output"),
     };
   }
-  const stub = env.STATS.get(env.STATS.idFromName("global"));
-  return jsonResponse({ prices: await stub.setPrices(prices) });
+  return jsonResponse({ prices: await setPrices(env, prices) });
 });
 add("get", "/api/upstreams", async ({ request }) => {
   const env = appEnv(request);
@@ -926,9 +941,7 @@ add("post", "/api/hosts", async ({ request }) => {
   }
   assertIpAllowed(auth.scopes, request);
   const sample = parseSample(host, await readJsonObject(request));
-  const stored = await env.STATS.get(
-    env.STATS.idFromName("global"),
-  ).ingestHostSample(sample);
+  const stored = await insertSample(sqlExec(env), sample);
   return jsonResponse({ host, stored });
 });
 add("get", "/api/hosts", async ({ request }) => {
@@ -936,7 +949,7 @@ add("get", "/api/hosts", async ({ request }) => {
   await requireObserver(env, request);
   const params = new URL(request.url).searchParams;
   return jsonResponse(
-    await env.STATS.get(env.STATS.idFromName("global")).hosts({
+    await collectHosts(sqlExec(env), {
       range: params.get("range") || undefined,
       host: params.get("host") || undefined,
     }),
@@ -1035,7 +1048,7 @@ add("post", "/v1/traces", async ({ request }) => {
   }
   const spans = spansFromOtlp(body);
   if (spans.length > 0) {
-    await env.STATS.get(env.STATS.idFromName("global")).ingestSpans(spans);
+    await insertSpans(sqlExec(env), spans);
   }
   return jsonResponse({ partialSuccess: {} });
 });

@@ -3,6 +3,8 @@
   "name": "ai-gateway",
   "main": "dist/worker.js",
   "compatibility_date": "2026-12-19",
+  // postgres (the Postgres driver) uses Node.js built-ins.
+  "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "routes": [{ "pattern": "ai.raygen.dev", "custom_domain": true }],
   // Serve only on ai.raygen.dev: no *.workers.dev or preview hostnames.
@@ -35,11 +37,23 @@
       "/load"
     ]
   },
-  // Audio sent to or produced by the models, kept 180 days (bucket lifecycle rule).
+  // Neon Postgres through Hyperdrive: users, tokens, request metadata, runs,
+  // traces, and host metrics. Caching is off so revoked tokens stop at once.
+  // `wrangler dev` uses localConnectionString instead.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "819efad6cf3b49da85776e705926806a",
+      "localConnectionString": "postgres://postgres:postgres@localhost:5432/ai_gateway"
+    }
+  ],
+  // Captured request and response bodies, and audio sent to or produced by
+  // the models, kept 180 days (bucket lifecycle rule).
   "r2_buckets": [{ "binding": "AUDIO", "bucket_name": "ai-gateway-audio" }],
   "analytics_engine_datasets": [
     { "binding": "ANALYTICS", "dataset": "ai_gateway_requests" }
   ],
+  // The old storage, kept only until POST /api/admin/import has copied it.
   "durable_objects": {
     "bindings": [
       { "name": "AUTH", "class_name": "AuthStore" },

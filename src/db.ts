@@ -1,39 +1,40 @@
 import type { Env } from "./env";
-import type { AuthStore } from "./store";
+import { type SqlExec, sqlExec } from "./pg";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS passkeys (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
   credential_id TEXT NOT NULL UNIQUE,
   public_key TEXT NOT NULL,
-  counter INTEGER NOT NULL DEFAULT 0,
+  counter BIGINT NOT NULL DEFAULT 0,
   transports TEXT NOT NULL DEFAULT '[]',
   name TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  last_used_at INTEGER
+  created_at BIGINT NOT NULL,
+  last_used_at BIGINT
 );
 CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys (user_id);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
+  created_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL,
   user_agent TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
 CREATE TABLE IF NOT EXISTS webauthn_challenges (
   id TEXT PRIMARY KEY,
   challenge TEXT NOT NULL,
   user_id TEXT,
   kind TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
   id TEXT PRIMARY KEY,
@@ -42,10 +43,10 @@ CREATE TABLE IF NOT EXISTS tokens (
   prefix TEXT NOT NULL,
   hash TEXT NOT NULL UNIQUE,
   kind TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER,
-  revoked_at INTEGER,
-  last_used_at INTEGER,
+  created_at BIGINT NOT NULL,
+  expires_at BIGINT,
+  revoked_at BIGINT,
+  last_used_at BIGINT,
   parent_id TEXT,
   scope TEXT
 );
@@ -54,14 +55,9 @@ CREATE INDEX IF NOT EXISTS tokens_parent ON tokens (parent_id);
 CREATE TABLE IF NOT EXISTS login_failures (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,
-  reset_at INTEGER NOT NULL
+  reset_at BIGINT NOT NULL
 );
 `;
-
-/** Columns added after the first release, applied to existing tables. */
-export const AUTH_MIGRATIONS: Array<
-  [table: string, column: string, type: string]
-> = [["tokens", "scope", "TEXT"]];
 
 export interface UserRow {
   id: string;
@@ -123,57 +119,22 @@ export interface TokenAuthRow extends TokenRow {
   parent_scope: string | null;
 }
 
-export type SqlValue = string | number | null;
-
-export interface SqlResult {
-  rows: Record<string, SqlValue | ArrayBuffer>[];
-  changes: number;
-}
-
-/**
- * A prepared statement with the D1 call shape (`bind`, `first`, `all`, `run`),
- * executed by the AuthStore Durable Object's SQLite database.
- */
-class Statement {
-  constructor(
-    private readonly store: DurableObjectStub<AuthStore>,
-    private readonly sql: string,
-    private readonly params: SqlValue[] = [],
-  ) {}
-
-  bind(...params: SqlValue[]): Statement {
-    return new Statement(this.store, this.sql, params);
-  }
-
-  async first<T>(): Promise<T | null> {
-    const result = await this.store.query(this.sql, this.params);
-    return (result.rows[0] as T | undefined) ?? null;
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    const result = await this.store.query(this.sql, this.params);
-    return { results: result.rows as T[] };
-  }
-
-  async run(): Promise<{ meta: { changes: number } }> {
-    const result = await this.store.query(this.sql, this.params);
-    return { meta: { changes: result.changes } };
-  }
-}
-
-/** Users, passkeys, sessions, and tokens live in one SQLite Durable Object. */
-export async function db(env: Env) {
-  const store = env.AUTH.get(env.AUTH.idFromName("auth"));
-  return { prepare: (sql: string) => new Statement(store, sql) };
+async function first<T>(
+  exec: SqlExec,
+  query: string,
+  ...params: Array<string | number | null>
+): Promise<T | undefined> {
+  const [row] = await exec(query, ...params);
+  return row as T | undefined;
 }
 
 // Users
 
 export async function countUsers(env: Env): Promise<number> {
-  const d1 = await db(env);
-  const row = await d1
-    .prepare("SELECT COUNT(*) AS count FROM users")
-    .first<{ count: number }>();
+  const row = await first<{ count: number }>(
+    sqlExec(env),
+    "SELECT COUNT(*) AS count FROM users",
+  );
   return row?.count ?? 0;
 }
 
@@ -181,26 +142,14 @@ export async function getUserByEmail(
   env: Env,
   email: string,
 ): Promise<UserRow | undefined> {
-  const d1 = await db(env);
-  return (
-    (await d1
-      .prepare("SELECT * FROM users WHERE email = ?")
-      .bind(email)
-      .first<UserRow>()) ?? undefined
-  );
+  return first(sqlExec(env), "SELECT * FROM users WHERE email = ?", email);
 }
 
 export async function getUserById(
   env: Env,
   id: string,
 ): Promise<UserRow | undefined> {
-  const d1 = await db(env);
-  return (
-    (await d1
-      .prepare("SELECT * FROM users WHERE id = ?")
-      .bind(id)
-      .first<UserRow>()) ?? undefined
-  );
+  return first(sqlExec(env), "SELECT * FROM users WHERE id = ?", id);
 }
 
 /** Inserts the owner account only if no users exist yet. */
@@ -208,14 +157,14 @@ export async function createFirstUser(
   env: Env,
   user: UserRow,
 ): Promise<boolean> {
-  const d1 = await db(env);
-  const result = await d1
-    .prepare(
-      "INSERT INTO users (id, email, password_hash, created_at) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)",
-    )
-    .bind(user.id, user.email, user.password_hash, user.created_at)
-    .run();
-  return (result.meta.changes ?? 0) > 0;
+  const rows = await sqlExec(env)(
+    "INSERT INTO users (id, email, password_hash, created_at) SELECT ?::text, ?::text, ?::text, ?::bigint WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING id",
+    user.id,
+    user.email,
+    user.password_hash,
+    user.created_at,
+  );
+  return rows.length > 0;
 }
 
 export async function updateUserPassword(
@@ -223,11 +172,11 @@ export async function updateUserPassword(
   userId: string,
   passwordHash: string,
 ): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare("UPDATE users SET password_hash = ? WHERE id = ?")
-    .bind(passwordHash, userId)
-    .run();
+  await sqlExec(env)(
+    "UPDATE users SET password_hash = ? WHERE id = ?",
+    passwordHash,
+    userId,
+  );
 }
 
 // Sessions
@@ -242,29 +191,23 @@ export async function createSession(
     userAgent: string | null;
   },
 ): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare(
-      "INSERT INTO sessions (id, user_id, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(
-      session.id,
-      session.userId,
-      session.createdAt,
-      session.expiresAt,
-      session.userAgent,
-    )
-    .run();
-  await d1
-    .prepare("DELETE FROM sessions WHERE expires_at < ?")
-    .bind(session.createdAt)
-    .run()
-    .catch(() => {});
+  const exec = sqlExec(env);
+  await exec(
+    "INSERT INTO sessions (id, user_id, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?)",
+    session.id,
+    session.userId,
+    session.createdAt,
+    session.expiresAt,
+    session.userAgent,
+  );
+  await exec(
+    "DELETE FROM sessions WHERE expires_at < ?",
+    session.createdAt,
+  ).catch(() => {});
 }
 
 export async function deleteSession(env: Env, id: string): Promise<void> {
-  const d1 = await db(env);
-  await d1.prepare("DELETE FROM sessions WHERE id = ?").bind(id).run();
+  await sqlExec(env)("DELETE FROM sessions WHERE id = ?", id);
 }
 
 export async function deleteOtherSessions(
@@ -272,11 +215,11 @@ export async function deleteOtherSessions(
   userId: string,
   keepSessionId: string,
 ): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?")
-    .bind(userId, keepSessionId)
-    .run();
+  await sqlExec(env)(
+    "DELETE FROM sessions WHERE user_id = ? AND id != ?",
+    userId,
+    keepSessionId,
+  );
 }
 
 export async function getSessionUser(
@@ -284,16 +227,15 @@ export async function getSessionUser(
   sessionId: string,
   now: number,
 ): Promise<UserRow | undefined> {
-  const d1 = await db(env);
-  const row = await d1
-    .prepare(
-      "SELECT u.*, s.expires_at AS session_expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
-    )
-    .bind(sessionId)
-    .first<UserRow & { session_expires_at: number }>();
+  const exec = sqlExec(env);
+  const row = await first<UserRow & { session_expires_at: number }>(
+    exec,
+    "SELECT u.*, s.expires_at AS session_expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
+    sessionId,
+  );
   if (!row) return undefined;
   if (row.session_expires_at <= now) {
-    await d1.prepare("DELETE FROM sessions WHERE id = ?").bind(sessionId).run();
+    await exec("DELETE FROM sessions WHERE id = ?", sessionId);
     return undefined;
   }
   const { session_expires_at: _expires, ...user } = row;
@@ -306,49 +248,38 @@ export async function listPasskeys(
   env: Env,
   userId: string,
 ): Promise<PasskeyRow[]> {
-  const d1 = await db(env);
-  const rows = await d1
-    .prepare(
-      "SELECT * FROM passkeys WHERE user_id = ? ORDER BY created_at DESC",
-    )
-    .bind(userId)
-    .all<PasskeyRow>();
-  return rows.results ?? [];
+  return (await sqlExec(env)(
+    "SELECT * FROM passkeys WHERE user_id = ? ORDER BY created_at DESC",
+    userId,
+  )) as unknown as PasskeyRow[];
 }
 
 export async function getPasskeyByCredentialId(
   env: Env,
   credentialId: string,
 ): Promise<PasskeyRow | undefined> {
-  const d1 = await db(env);
-  return (
-    (await d1
-      .prepare("SELECT * FROM passkeys WHERE credential_id = ?")
-      .bind(credentialId)
-      .first<PasskeyRow>()) ?? undefined
+  return first(
+    sqlExec(env),
+    "SELECT * FROM passkeys WHERE credential_id = ?",
+    credentialId,
   );
 }
 
 export async function insertPasskey(env: Env, row: PasskeyRow): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare(
-      `INSERT INTO passkeys
-        (id, user_id, credential_id, public_key, counter, transports, name, created_at, last_used_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      row.id,
-      row.user_id,
-      row.credential_id,
-      row.public_key,
-      row.counter,
-      row.transports,
-      row.name,
-      row.created_at,
-      row.last_used_at,
-    )
-    .run();
+  await sqlExec(env)(
+    `INSERT INTO passkeys
+      (id, user_id, credential_id, public_key, counter, transports, name, created_at, last_used_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.id,
+    row.user_id,
+    row.credential_id,
+    row.public_key,
+    row.counter,
+    row.transports,
+    row.name,
+    row.created_at,
+    row.last_used_at,
+  );
 }
 
 export async function updatePasskeyCounter(
@@ -357,11 +288,12 @@ export async function updatePasskeyCounter(
   counter: number,
   lastUsedAt: number,
 ): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare("UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?")
-    .bind(counter, lastUsedAt, id)
-    .run();
+  await sqlExec(env)(
+    "UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?",
+    counter,
+    lastUsedAt,
+    id,
+  );
 }
 
 export async function deletePasskey(
@@ -369,12 +301,12 @@ export async function deletePasskey(
   id: string,
   userId: string,
 ): Promise<boolean> {
-  const d1 = await db(env);
-  const result = await d1
-    .prepare("DELETE FROM passkeys WHERE id = ? AND user_id = ?")
-    .bind(id, userId)
-    .run();
-  return (result.meta.changes ?? 0) > 0;
+  const rows = await sqlExec(env)(
+    "DELETE FROM passkeys WHERE id = ? AND user_id = ? RETURNING id",
+    id,
+    userId,
+  );
+  return rows.length > 0;
 }
 
 // WebAuthn challenges
@@ -383,18 +315,19 @@ export async function storeChallenge(
   env: Env,
   row: ChallengeRow,
 ): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare(
-      "INSERT INTO webauthn_challenges (id, challenge, user_id, kind, expires_at) VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(row.id, row.challenge, row.user_id, row.kind, row.expires_at)
-    .run();
-  await d1
-    .prepare("DELETE FROM webauthn_challenges WHERE expires_at < ?")
-    .bind(Date.now())
-    .run()
-    .catch(() => {});
+  const exec = sqlExec(env);
+  await exec(
+    "INSERT INTO webauthn_challenges (id, challenge, user_id, kind, expires_at) VALUES (?, ?, ?, ?, ?)",
+    row.id,
+    row.challenge,
+    row.user_id,
+    row.kind,
+    row.expires_at,
+  );
+  await exec(
+    "DELETE FROM webauthn_challenges WHERE expires_at < ?",
+    Date.now(),
+  ).catch(() => {});
 }
 
 export async function consumeChallenge(
@@ -403,13 +336,13 @@ export async function consumeChallenge(
   kind: string,
   now: number,
 ): Promise<ChallengeRow | undefined> {
-  const d1 = await db(env);
   // Delete and read in one statement so a challenge can be used only once,
   // even by concurrent verify requests.
-  const row = await d1
-    .prepare("DELETE FROM webauthn_challenges WHERE id = ? RETURNING *")
-    .bind(id)
-    .first<ChallengeRow>();
+  const row = await first<ChallengeRow>(
+    sqlExec(env),
+    "DELETE FROM webauthn_challenges WHERE id = ? RETURNING *",
+    id,
+  );
   if (!row || row.kind !== kind || row.expires_at <= now) return undefined;
   return row;
 }
@@ -417,45 +350,36 @@ export async function consumeChallenge(
 // Tokens
 
 export async function insertToken(env: Env, row: TokenRow): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare(
-      `INSERT INTO tokens
-        (id, user_id, name, prefix, hash, kind, created_at, expires_at, revoked_at, last_used_at, parent_id, scope)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      row.id,
-      row.user_id,
-      row.name,
-      row.prefix,
-      row.hash,
-      row.kind,
-      row.created_at,
-      row.expires_at,
-      row.revoked_at,
-      row.last_used_at,
-      row.parent_id,
-      row.scope,
-    )
-    .run();
+  await sqlExec(env)(
+    `INSERT INTO tokens
+      (id, user_id, name, prefix, hash, kind, created_at, expires_at, revoked_at, last_used_at, parent_id, scope)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.id,
+    row.user_id,
+    row.name,
+    row.prefix,
+    row.hash,
+    row.kind,
+    row.created_at,
+    row.expires_at,
+    row.revoked_at,
+    row.last_used_at,
+    row.parent_id,
+    row.scope,
+  );
 }
 
 export async function getTokenByHash(
   env: Env,
   hash: string,
 ): Promise<TokenAuthRow | undefined> {
-  const d1 = await db(env);
-  return (
-    (await d1
-      .prepare(
-        `SELECT t.*, p.id AS parent_found, p.expires_at AS parent_expires_at,
-                p.revoked_at AS parent_revoked_at, p.scope AS parent_scope
-           FROM tokens t LEFT JOIN tokens p ON p.id = t.parent_id
-          WHERE t.hash = ?`,
-      )
-      .bind(hash)
-      .first<TokenAuthRow>()) ?? undefined
+  return first(
+    sqlExec(env),
+    `SELECT t.*, p.id AS parent_found, p.expires_at AS parent_expires_at,
+            p.revoked_at AS parent_revoked_at, p.scope AS parent_scope
+       FROM tokens t LEFT JOIN tokens p ON p.id = t.parent_id
+      WHERE t.hash = ?`,
+    hash,
   );
 }
 
@@ -463,21 +387,13 @@ export async function getTokenById(
   env: Env,
   id: string,
 ): Promise<TokenRow | undefined> {
-  const d1 = await db(env);
-  return (
-    (await d1
-      .prepare("SELECT * FROM tokens WHERE id = ?")
-      .bind(id)
-      .first<TokenRow>()) ?? undefined
-  );
+  return first(sqlExec(env), "SELECT * FROM tokens WHERE id = ?", id);
 }
 
 export async function listTokens(env: Env): Promise<TokenRow[]> {
-  const d1 = await db(env);
-  const rows = await d1
-    .prepare("SELECT * FROM tokens ORDER BY created_at DESC LIMIT 500")
-    .all<TokenRow>();
-  return rows.results ?? [];
+  return (await sqlExec(env)(
+    "SELECT * FROM tokens ORDER BY created_at DESC LIMIT 500",
+  )) as unknown as TokenRow[];
 }
 
 export async function touchToken(
@@ -485,11 +401,11 @@ export async function touchToken(
   id: string,
   now: number,
 ): Promise<void> {
-  const d1 = await db(env);
-  await d1
-    .prepare("UPDATE tokens SET last_used_at = ? WHERE id = ?")
-    .bind(now, id)
-    .run();
+  await sqlExec(env)(
+    "UPDATE tokens SET last_used_at = ? WHERE id = ?",
+    now,
+    id,
+  );
 }
 
 export async function updateToken(
@@ -502,7 +418,6 @@ export async function updateToken(
     scope?: string | null;
   },
 ): Promise<TokenRow | undefined> {
-  const d1 = await db(env);
   const sets: string[] = [];
   const values: Array<string | number | null> = [];
   if (fields.name !== undefined) {
@@ -516,21 +431,21 @@ export async function updateToken(
     }
   }
   if (sets.length > 0) {
-    await d1
-      .prepare(`UPDATE tokens SET ${sets.join(", ")} WHERE id = ?`)
-      .bind(...values, id)
-      .run();
+    await sqlExec(env)(
+      `UPDATE tokens SET ${sets.join(", ")} WHERE id = ?`,
+      ...values,
+      id,
+    );
   }
   return getTokenById(env, id);
 }
 
 export async function deleteToken(env: Env, id: string): Promise<boolean> {
-  const d1 = await db(env);
-  const result = await d1
-    .prepare("DELETE FROM tokens WHERE id = ?")
-    .bind(id)
-    .run();
-  return (result.meta.changes ?? 0) > 0;
+  const rows = await sqlExec(env)(
+    "DELETE FROM tokens WHERE id = ? RETURNING id",
+    id,
+  );
+  return rows.length > 0;
 }
 
 // Login rate limiting
@@ -540,11 +455,11 @@ export async function loginAttemptCount(
   key: string,
   now: number,
 ): Promise<number> {
-  const d1 = await db(env);
-  const row = await d1
-    .prepare("SELECT count, reset_at FROM login_failures WHERE key = ?")
-    .bind(key)
-    .first<{ count: number; reset_at: number }>();
+  const row = await first<{ count: number; reset_at: number }>(
+    sqlExec(env),
+    "SELECT count, reset_at FROM login_failures WHERE key = ?",
+    key,
+  );
   if (!row || row.reset_at <= now) return 0;
   return row.count;
 }
@@ -555,27 +470,19 @@ export async function recordLoginFailure(
   now: number,
   windowMs: number,
 ): Promise<void> {
-  const d1 = await db(env);
-  const row = await d1
-    .prepare("SELECT count, reset_at FROM login_failures WHERE key = ?")
-    .bind(key)
-    .first<{ count: number; reset_at: number }>();
-  if (row && row.reset_at > now) {
-    await d1
-      .prepare("UPDATE login_failures SET count = count + 1 WHERE key = ?")
-      .bind(key)
-      .run();
-  } else {
-    await d1
-      .prepare(
-        "INSERT OR REPLACE INTO login_failures (key, count, reset_at) VALUES (?, 1, ?)",
-      )
-      .bind(key, now + windowMs)
-      .run();
-  }
+  // A failure inside the window adds one; after it, a new window starts.
+  await sqlExec(env)(
+    `INSERT INTO login_failures (key, count, reset_at) VALUES (?, 1, ?)
+     ON CONFLICT (key) DO UPDATE SET
+       count = CASE WHEN login_failures.reset_at > ? THEN login_failures.count + 1 ELSE 1 END,
+       reset_at = CASE WHEN login_failures.reset_at > ? THEN login_failures.reset_at ELSE excluded.reset_at END`,
+    key,
+    now + windowMs,
+    now,
+    now,
+  );
 }
 
 export async function clearLoginFailures(env: Env, key: string): Promise<void> {
-  const d1 = await db(env);
-  await d1.prepare("DELETE FROM login_failures WHERE key = ?").bind(key).run();
+  await sqlExec(env)("DELETE FROM login_failures WHERE key = ?", key);
 }

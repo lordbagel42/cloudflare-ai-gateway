@@ -9,7 +9,9 @@ const result = await Bun.build({
   outdir: "dist",
   format: "esm",
   target: "browser",
-  external: ["cloudflare:workers"],
+  // Wrangler bundles postgres, picking its Workers build through the workerd
+  // condition; that build uses Node.js built-ins, which workerd provides.
+  external: ["cloudflare:workers", "postgres"],
   plugins: [aot("src/app.ts", { target: "workerd" })],
 });
 

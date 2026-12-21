@@ -1,12 +1,17 @@
-import type { AuthStore, StatsStore } from "./store";
+import type { AuthStore, StatsStore } from "./worker";
 
 export interface VpcBinding {
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>;
 }
 
 export interface Env {
-  AUTH: DurableObjectNamespace<AuthStore>;
-  STATS: DurableObjectNamespace<StatsStore>;
+  /** Postgres (Neon) through Hyperdrive; holds everything but bodies and audio. */
+  HYPERDRIVE: Hyperdrive;
+  /** Old Durable Object storage, read only by the one-time import. */
+  AUTH?: DurableObjectNamespace<AuthStore>;
+  STATS?: DurableObjectNamespace<StatsStore>;
+  /** Enables POST /api/admin/import while set. */
+  IMPORT_TOKEN?: string;
   ANALYTICS?: AnalyticsEngineDataset;
   /** JSON array (or name-keyed object) of upstream llama.cpp servers. */
   UPSTREAMS?: string;

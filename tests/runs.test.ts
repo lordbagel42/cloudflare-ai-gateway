@@ -1,24 +1,17 @@
-import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { buildRecord, StreamMeter } from "../src/analytics";
+import type { SqlExec } from "../src/pg";
 import { collectRun, collectRuns, identifyRun } from "../src/runs";
-import { insertRecord, migrate, SCHEMA, type SqlExec } from "../src/stats";
+import { bodyReader, insertRecord, storeBodies } from "../src/stats";
+import { memoryBucket, memoryDb } from "./pg";
 
-function memoryDb(): SqlExec {
-  const db = new DatabaseSync(":memory:");
-  const exec: SqlExec = (sql, ...bindings) => {
-    if (
-      bindings.length === 0 &&
-      sql.trim().replace(/;\s*$/, "").includes(";")
-    ) {
-      db.exec(sql);
-      return [];
-    }
-    return db.prepare(sql).all(...bindings) as Record<string, unknown>[];
-  };
-  exec(SCHEMA);
-  migrate(exec);
-  return exec;
+interface Store {
+  exec: SqlExec;
+  bucket: R2Bucket;
+}
+
+async function memoryStore(): Promise<Store> {
+  return { exec: await memoryDb(), bucket: memoryBucket() };
 }
 
 const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
@@ -26,7 +19,7 @@ let counter = 0;
 
 /** Sends one streamed chat step through the meter and into the store. */
 async function record(
-  exec: SqlExec,
+  { exec, bucket }: Store,
   headers: Record<string, string>,
   body: Record<string, unknown>,
   sse: string,
@@ -69,7 +62,9 @@ async function record(
     meter.finish(100),
   );
   result.ts = ts;
-  insertRecord(exec, result);
+  await insertRecord(exec, result);
+  if (result.capture)
+    await storeBodies(bucket, result.requestId, result.capture);
 }
 
 const system = { role: "system", content: "You are b." };
@@ -115,11 +110,11 @@ const toolResult = { role: "tool", tool_call_id: "c1", content: "a.txt" };
 
 describe("agent runs", () => {
   it("groups a headerless tool loop and splits a rerun of the same prompt", async () => {
-    const exec = memoryDb();
+    const store = await memoryStore();
     const now = Date.now();
-    await record(exec, {}, { messages: [system, user] }, callSse, now - 5000);
+    await record(store, {}, { messages: [system, user] }, callSse, now - 5000);
     await record(
-      exec,
+      store,
       {},
       { messages: [system, user, assistant, toolResult] },
       event({ choices: [{ delta: { content: "a.txt exists" } }] }),
@@ -127,19 +122,23 @@ describe("agent runs", () => {
     );
     // Same opening, conversation restarted: a new run.
     await record(
-      exec,
+      store,
       {},
       { messages: [system, user] },
       event({ choices: [{ delta: { content: "hi" } }] }),
       now - 3000,
     );
 
-    const { runs } = collectRuns(exec, { range: "1h" });
+    const { runs } = await collectRuns(store.exec, { range: "1h" });
     expect(runs.map((run) => run.steps).sort()).toEqual([1, 2]);
     const loop = runs.find((run) => run.steps === 2);
     expect(loop).toMatchObject({ toolCalls: 1, title: "list files" });
 
-    const detail = collectRun(exec, loop?.runId ?? "");
+    const detail = await collectRun(
+      store.exec,
+      bodyReader(store.bucket),
+      loop?.runId ?? "",
+    );
     expect(detail?.system).toBe("You are b.");
     const [first, second] = detail?.steps ?? [];
     expect(first?.input.map((m) => m.role)).toEqual(["user"]);
@@ -153,35 +152,35 @@ describe("agent runs", () => {
   });
 
   it("joins a step whose record arrives after a later step's", async () => {
-    const exec = memoryDb();
+    const store = await memoryStore();
     const now = Date.now();
     const reply = event({ choices: [{ delta: { content: "ok" } }] });
     await record(
-      exec,
+      store,
       {},
       { messages: [system, user, assistant, toolResult] },
       reply,
       now - 4000,
     );
-    await record(exec, {}, { messages: [system, user] }, callSse, now - 5000);
-    expect(collectRuns(exec, { range: "1h" }).runs.map((r) => r.steps)).toEqual(
-      [2],
-    );
+    await record(store, {}, { messages: [system, user] }, callSse, now - 5000);
+    expect(
+      (await collectRuns(store.exec, { range: "1h" })).runs.map((r) => r.steps),
+    ).toEqual([2]);
   });
 
   it("keeps a session header's run and links subagent sessions", async () => {
-    const exec = memoryDb();
+    const store = await memoryStore();
     const now = Date.now();
     const reply = event({ choices: [{ delta: { content: "ok" } }] });
     await record(
-      exec,
+      store,
       { "x-opencode-session-id": "ses_A" },
       { messages: [{ role: "user", content: "x" }] },
       reply,
       now - 3000,
     );
     await record(
-      exec,
+      store,
       {
         "x-opencode-session-id": "ses_B",
         "x-opencode-parent-session-id": "ses_A",
@@ -192,22 +191,34 @@ describe("agent runs", () => {
     );
     // A shorter conversation under the same session still continues its run.
     await record(
-      exec,
+      store,
       { "x-opencode-session-id": "ses_A" },
       { messages: [{ role: "user", content: "z" }] },
       reply,
       now - 1000,
     );
 
-    const { runs } = collectRuns(exec, { range: "1h" });
+    const { runs } = await collectRuns(store.exec, { range: "1h" });
     const parent = runs.find((run) => run.session === "ses_A");
     const child = runs.find((run) => run.session === "ses_B");
     expect(parent?.steps).toBe(2);
     expect(
-      collectRun(exec, parent?.runId ?? "")?.children.map((c) => c.runId),
+      (
+        await collectRun(
+          store.exec,
+          bodyReader(store.bucket),
+          parent?.runId ?? "",
+        )
+      )?.children.map((c) => c.runId),
     ).toEqual([child?.runId]);
-    expect(collectRun(exec, child?.runId ?? "")?.parentRunId).toBe(
-      parent?.runId,
-    );
+    expect(
+      (
+        await collectRun(
+          store.exec,
+          bodyReader(store.bucket),
+          child?.runId ?? "",
+        )
+      )?.parentRunId,
+    ).toBe(parent?.runId);
   });
 });

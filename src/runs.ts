@@ -1,12 +1,11 @@
 import type { RunInfo } from "./analytics";
 import { sha256Hex } from "./crypto";
+import type { SqlExec, SqlValue } from "./pg";
 import {
+  type BodyReader,
   num,
   rangeConfig,
-  readPayload,
   rowToRecent,
-  type SqlExec,
-  type SqlValue,
   type StatsRecent,
 } from "./stats";
 
@@ -187,7 +186,7 @@ const RUN_COLUMNS = `run_id,
   SUM(tool_calls) AS tc,
   MAX(session) AS session, MAX(parent_session) AS parent_session,
   MAX(run_name) AS run_name, MIN(title) AS title, MAX(key_name) AS key_name, MAX(client) AS client,
-  GROUP_CONCAT(DISTINCT model) AS models`;
+  string_agg(DISTINCT model, ',') AS models`;
 
 function toRunRow(row: Json, now: number): RunRow {
   const startedAt = num(row.started);
@@ -218,11 +217,11 @@ function toRunRow(row: Json, now: number): RunRow {
 }
 
 /** Runs with any request in the range, aggregated over all their requests. */
-export function collectRuns(
+export async function collectRuns(
   exec: SqlExec,
   options: RunsOptions = {},
   now = Date.now(),
-): RunsResponse {
+): Promise<RunsResponse> {
   const config = rangeConfig(options.range, now);
   const limit = Math.min(1000, Math.max(1, Math.floor(options.limit ?? 200)));
   const where = ["run_id IS NOT NULL", "ts >= ?", "ts <= ?"];
@@ -235,14 +234,16 @@ export function collectRuns(
   if (q) {
     const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     where.push(
-      "(run_id LIKE ? ESCAPE '\\' OR session LIKE ? ESCAPE '\\' OR run_name LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\' OR client LIKE ? ESCAPE '\\' OR key_name LIKE ? ESCAPE '\\')",
+      "(run_id ILIKE ? OR session ILIKE ? OR run_name ILIKE ? OR title ILIKE ? OR model ILIKE ? OR client ILIKE ? OR key_name ILIKE ?)",
     );
     bindings.push(like, like, like, like, like, like, like);
   }
   const inRange = `SELECT DISTINCT run_id FROM requests WHERE ${where.join(" AND ")}`;
-  const all = exec(
-    `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id IN (${inRange}) GROUP BY run_id ORDER BY last DESC`,
-    ...bindings,
+  const all = (
+    await exec(
+      `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id IN (${inRange}) GROUP BY run_id ORDER BY last DESC`,
+      ...bindings,
+    )
   ).map((row) => toRunRow(row, now));
 
   const bucketStart =
@@ -258,8 +259,8 @@ export function collectRuns(
     outputTokens: 0,
     cachedTokens: 0,
   }));
-  for (const row of exec(
-    `SELECT CAST((ts - ?) / ? AS INTEGER) AS b, SUM(input_tokens) AS i,
+  for (const row of await exec(
+    `SELECT (ts - ?) / ? AS b, SUM(input_tokens) AS i,
        SUM(output_tokens) AS o, SUM(cached_tokens) AS c
      FROM requests WHERE ${where.join(" AND ")} GROUP BY b`,
     bucketStart,
@@ -318,9 +319,11 @@ export function collectRuns(
     series,
     clients: { keys, runs: clientRuns },
     facets: {
-      keys: exec(
-        "SELECT DISTINCT key_name AS k FROM requests WHERE run_id IS NOT NULL AND key_name IS NOT NULL AND ts >= ? LIMIT 100",
-        now - 30 * 86_400_000,
+      keys: (
+        await exec(
+          "SELECT DISTINCT key_name AS k FROM requests WHERE run_id IS NOT NULL AND key_name IS NOT NULL AND ts >= ? LIMIT 100",
+          now - 30 * 86_400_000,
+        )
       ).map((row) => String(row.k)),
     },
     runs: all.slice(0, limit),
@@ -577,20 +580,30 @@ function parseJson(text: string | null): unknown {
 }
 
 /** One run with every step's new input, reply, reasoning, and tool calls. */
-export function collectRun(
+export async function collectRun(
   exec: SqlExec,
+  readBody: BodyReader,
   runId: string,
   now = Date.now(),
-): RunDetail | null {
-  const [summary] = exec(
+): Promise<RunDetail | null> {
+  const [summary] = await exec(
     `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id = ? GROUP BY run_id`,
     runId,
   );
   if (!summary) return null;
   const run = toRunRow(summary, now);
-  const rows = exec(
+  const rows = await exec(
     "SELECT * FROM requests WHERE run_id = ? ORDER BY ts - ms, id",
     runId,
+  );
+  const bodies = await Promise.all(
+    rows.map(async (row) => {
+      const id = String(row.request_id);
+      return {
+        request: await readBody(id, "request"),
+        response: await readBody(id, "response"),
+      };
+    }),
   );
   const keyId = rows[0]?.key_id ?? null;
 
@@ -600,9 +613,7 @@ export function collectRun(
   let previous = 0;
   const steps: RunStep[] = rows.map((row, index) => {
     const recent = rowToRecent(row);
-    const body = asObject(
-      parseJson(readPayload(exec, recent.requestId, "request")),
-    );
+    const body = asObject(parseJson(bodies[index]?.request ?? null));
     const items = body ? (conversation(body) ?? []) : [];
     if (index === 0 && body) {
       const instructions =
@@ -646,7 +657,7 @@ export function collectRun(
       .filter((item) => !(index === 0 && isSystem(item)))
       .map(toMessage);
 
-    const raw = readPayload(exec, recent.requestId, "response");
+    const raw = bodies[index]?.response ?? null;
     const parsed = asObject(parseJson(raw));
     const output = parsed
       ? outputFromJson(parsed)
@@ -700,32 +711,43 @@ export function collectRun(
   }
 
   const parentRunId = run.parentSession
-    ? ((exec(
-        "SELECT run_id FROM requests WHERE session = ? AND key_id IS ? AND run_id IS NOT NULL ORDER BY ts DESC LIMIT 1",
-        run.parentSession,
-        keyId as SqlValue,
+    ? (((
+        await exec(
+          "SELECT run_id FROM requests WHERE session = ? AND key_id IS NOT DISTINCT FROM ?::text AND run_id IS NOT NULL ORDER BY ts DESC LIMIT 1",
+          run.parentSession,
+          keyId as SqlValue,
+        )
       )[0]?.run_id as string | undefined) ?? null)
     : null;
   const children = run.session
-    ? exec(
-        `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id IN (SELECT DISTINCT run_id FROM requests WHERE parent_session = ? AND key_id IS ? AND run_id IS NOT NULL) GROUP BY run_id ORDER BY started`,
-        run.session,
-        keyId as SqlValue,
+    ? (
+        await exec(
+          `SELECT ${RUN_COLUMNS} FROM requests WHERE run_id IN (SELECT DISTINCT run_id FROM requests WHERE parent_session = ? AND key_id IS NOT DISTINCT FROM ?::text AND run_id IS NOT NULL) GROUP BY run_id ORDER BY started`,
+          run.session,
+          keyId as SqlValue,
+        )
       ).map((row) => toRunRow(row, now))
     : [];
   return { run, parentRunId, children, system, tools, params, steps };
 }
 
 /** Everything captured for one request. */
-export function collectPayload(exec: SqlExec, requestId: string) {
-  const [row] = exec("SELECT * FROM requests WHERE request_id = ?", requestId);
+export async function collectPayload(
+  exec: SqlExec,
+  readBody: BodyReader,
+  requestId: string,
+) {
+  const [row] = await exec(
+    "SELECT * FROM requests WHERE request_id = ?",
+    requestId,
+  );
   if (!row) return null;
   return {
     request: rowToRecent(row),
     requestHeaders: parseJson(
-      readPayload(exec, requestId, "request_headers"),
+      await readBody(requestId, "request_headers"),
     ) as Record<string, string> | null,
-    requestBody: readPayload(exec, requestId, "request"),
-    responseBody: readPayload(exec, requestId, "response"),
+    requestBody: await readBody(requestId, "request"),
+    responseBody: await readBody(requestId, "response"),
   };
 }

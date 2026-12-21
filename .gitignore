@@ -8,3 +8,5 @@ web/.svelte-kit/
 worker-configuration.d.ts
 .DS_Store
 *.log
+.neon
+.env.local

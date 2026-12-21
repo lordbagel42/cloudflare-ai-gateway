@@ -1,4 +1,5 @@
 import type { Env } from "./env";
+import { storeRequest } from "./store";
 import type { Span } from "./trace";
 
 /**
@@ -584,8 +585,8 @@ export function buildRecord(
 }
 
 /**
- * Logs the record, writes an Analytics Engine data point, and persists it in
- * the StatsStore Durable Object without delaying the response.
+ * Logs the record, writes an Analytics Engine data point, and stores it in
+ * Postgres and R2 without delaying the response.
  */
 export function recordRequest(
   env: Env,
@@ -647,17 +648,11 @@ export function recordRequest(
       JSON.stringify({ event: "analytics_failed", error: `${error}` }),
     );
   }
-  if (!env.STATS) return;
-  try {
-    const stub = env.STATS.get(env.STATS.idFromName("global"));
-    waitUntil(
-      Promise.resolve(stub.record(record)).catch((error) => {
-        console.error(
-          JSON.stringify({ event: "stats_failed", error: `${error}` }),
-        );
-      }),
-    );
-  } catch (error) {
-    console.error(JSON.stringify({ event: "stats_failed", error: `${error}` }));
-  }
+  waitUntil(
+    storeRequest(env, record).catch((error) => {
+      console.error(
+        JSON.stringify({ event: "stats_failed", error: `${error}` }),
+      );
+    }),
+  );
 }
