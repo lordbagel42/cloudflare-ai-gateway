@@ -291,11 +291,17 @@ async function sendUpstream(
   }
 }
 
-/** Request headers the model host reads: llama.cpp keys stream replay by X-Conversation-Id. */
+/**
+ * Request headers the model host reads: llama.cpp keys stream replay by
+ * X-Conversation-Id, and Glimmer keys a Persistent task's clock by the session.
+ */
 const FORWARDED_REQUEST_HEADERS = [
   "content-type",
   "accept",
   "x-conversation-id",
+  "x-agent-run-id",
+  "x-session-id",
+  "x-session-affinity",
 ];
 
 export function gatewayHeaders(

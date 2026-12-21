@@ -227,7 +227,7 @@ describe("stats helpers", () => {
 });
 
 describe("proxy headers", () => {
-  it("forwards X-Conversation-Id both ways and keeps credentials private", () => {
+  it("forwards X-Conversation-Id and session headers, and keeps credentials private", () => {
     const request = new Request("https://ai.raygen.dev/v1/chat/completions", {
       headers: {
         authorization: "Bearer secret",
@@ -246,7 +246,7 @@ describe("proxy headers", () => {
       "glimmer-persistent-0123456789abcdef0123456789abcdef",
     );
     expect(sent.get("authorization")).toBeNull();
-    expect(sent.get("x-session-id")).toBeNull();
+    expect(sent.get("x-session-id")).toBe("fx-1");
 
     const upstream = new Headers({
       "x-conversation-id": "glimmer-persistent-ffff",
