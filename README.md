@@ -318,12 +318,15 @@ Optional vars:
 Open `https://ai.raygen.dev`:
 
 1. Create the owner account with email, password, and the `SETUP_TOKEN` value.
-2. Go to **Account** and add a passkey (Touch ID, Windows Hello, or a security
-   key). Passkeys work alongside the password for sign-in.
-3. Go to **Tokens** to create API tokens or mint short-lived tokens.
-4. **Overview** shows requests, tokens, latency, TTFT, tokens/sec, upstream
-   health, breakdowns, and recent request metadata. **Upstreams** shows each
+2. Go to **Settings → Account** and add a passkey (Touch ID, Windows Hello, or
+   a security key). Passkeys work alongside the password for sign-in.
+3. Go to **Settings → API keys** to create API keys or mint short-lived keys,
+   and **Settings → Pricing** to set each model's price per million tokens.
+4. **Overview** shows requests, tokens, cost, latency, TTFT, tokens/sec,
+   upstream health, and live slots. **Settings → Upstreams** shows each
    upstream's private transport, health response, and discovered models.
+   **Settings → CLI and API** has the base URL, the gw install command, and the
+   MCP URL.
 5. `/docs` serves the Scalar API reference and `/openapi.json` the OpenAPI 3.1
    spec.
 
@@ -458,8 +461,10 @@ gen_ai attributes and a `first_token` event. Responses carry
 (OTLP/HTTP JSON, any API key) show up in the same waterfall on the Traces page.
 
 Logs, runs, traces, stats, live metrics, and stored audio are readable by a
-dashboard session or by an API key with **Can read logs** (scope
-`"observability": true`) for tools and agents:
+dashboard session or by an API key with **Reads logs** (scope
+`"observability": true`) for tools and agents. A key with **Admin** (scope
+`"admin": true`) can also manage API keys and prices through `/api/tokens` and
+`/api/prices`, as the dashboard does; treat it like the owner's password:
 
 ```bash
 curl -fsSL https://ai.raygen.dev/install.sh | sh   # installs gw to ~/.local/bin (Node 18+)
@@ -470,7 +475,17 @@ gw log <request-id>      # bodies, headers, trace, stored audio
 gw trace <trace-id>      # span waterfall
 gw audio <request-id> request -o turn.wav
 gw tail --status error
+
+# with an admin key
+gw tokens                                        # keys, limits, and access
+gw tokens create laptop --models 'muse-*' --rpm 60 --expires 30d
+gw tokens edit laptop --clear rpm --observability
+gw tokens revoke laptop
+gw prices set muse-glimmer-1.5-30b-uncensored 10 50   # $ per 1M input, output
 ```
+
+Cost on the dashboard, in logs, and in agent runs uses these prices, and
+saving new prices reprices past traffic.
 
 Each model host also runs `gw agent`, which pushes CPU, RAM, swap, GPU
 utilization, VRAM, temperature and power (nvidia-smi or amdgpu sysfs), disk,

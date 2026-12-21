@@ -1,6 +1,7 @@
 // gw: query ai.raygen.dev logs, agent runs, traces, stats, live metrics, and
-// stored audio from a terminal or an agent. Node 18+, no dependencies.
-// Auth: GW_TOKEN, or a token saved by `gw login` (an API key with log access).
+// stored audio, and manage API tokens and prices, from a terminal or an agent.
+// Node 18+, no dependencies. Auth: GW_TOKEN, or a token saved by `gw login`
+// (an API key with log access; managing needs admin access).
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,7 +9,7 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { Collector } from "./agent";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const BASE = (process.env.GW_URL ?? "https://ai.raygen.dev").replace(/\/$/, "");
 const TOKEN_FILE =
   process.env.GW_TOKEN_FILE ??
@@ -18,7 +19,7 @@ const TOKEN_FILE =
     "token",
   );
 
-const HELP = `gw ${VERSION}: debug requests through ${BASE}
+const HELP = `gw ${VERSION}: debug and manage the gateway at ${BASE}
 
 Find things
   gw logs  [-q text] [--status 5xx] [--model m] [--upstream u] [--key name]
@@ -44,8 +45,24 @@ Host agent (runs on each model host)
   gw agent login                   save a host key (scope.host) from stdin to
                                    ~/.config/gw/agent-token (or GW_AGENT_TOKEN)
 
+Manage (needs a key with admin access)
+  gw tokens [--all]                list API tokens (--all includes revoked and expired)
+  gw tokens create <name> [limits] [--expires 30d]   prints the new key once
+  gw tokens edit <token> [--name n] [limits] [--clear f,..] [--expires 30d|never]
+  gw tokens revoke|restore|delete <token>   <token> is an id, id prefix, or name
+  gw prices                        USD per million tokens, and the models without one
+  gw prices set <model> <input> <output> [cached]   cached defaults to input
+  gw prices rm <model>
+
+  limits: --models a,b --upstreams a,b --endpoints chat,.. --rpm n
+          --max-output n --budget-tokens n --budget-requests n
+          --period hour|day|week|month|total --ips cidr,.. --host name
+          --observability (reads logs) --admin (manages tokens and prices)
+  --clear takes field names: models, upstreams, endpoints, budget, rpm,
+          maxOutputTokens, ips, host, observability, admin
+
 Other
-  gw api <path>                    raw GET, prints JSON (e.g. gw api /api/logs?limit=5)
+  gw api [-X METHOD] <path> [-d json]   raw request, prints JSON (e.g. gw api /api/logs?limit=5)
   gw login                         save a token read from stdin to ${TOKEN_FILE}
   gw whoami                        check the token
 
@@ -78,6 +95,24 @@ const { values: opts, positionals } = parseArgs({
     interval: { type: "string" },
     once: { type: "boolean" },
     "dry-run": { type: "boolean" },
+    all: { type: "boolean" },
+    name: { type: "string" },
+    models: { type: "string" },
+    upstreams: { type: "string" },
+    endpoints: { type: "string" },
+    rpm: { type: "string" },
+    "max-output": { type: "string" },
+    "budget-tokens": { type: "string" },
+    "budget-requests": { type: "string" },
+    period: { type: "string" },
+    ips: { type: "string" },
+    host: { type: "string" },
+    observability: { type: "boolean" },
+    admin: { type: "boolean" },
+    clear: { type: "string" },
+    expires: { type: "string" },
+    method: { type: "string", short: "X" },
+    data: { type: "string", short: "d" },
   },
 });
 
@@ -102,19 +137,26 @@ function token(): string {
     return readFileSync(TOKEN_FILE, "utf8").trim();
   } catch {
     return fail(
-      `no token. Set GW_TOKEN or run: echo <key> | gw login\nThe key needs log access (Tokens → Limits and access → Can read logs).`,
+      `no token. Set GW_TOKEN or run: echo <key> | gw login\nThe key needs log access, or admin access to manage tokens and prices (Settings → API keys).`,
     );
   }
 }
 
-async function get(path: string): Promise<Response> {
+async function send(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<Response> {
   let response: Response;
   try {
     response = await fetch(`${BASE}${path}`, {
+      method,
       headers: {
         authorization: `Bearer ${token()}`,
         "user-agent": `gw/${VERSION}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (error) {
     return fail(`cannot reach ${BASE}: ${error}`);
@@ -129,6 +171,8 @@ async function get(path: string): Promise<Response> {
   }
   return response;
 }
+
+const get = (path: string) => send("GET", path);
 
 // Logged prompts, span names, and attributes come from clients. Dropping
 // control characters keeps them from driving the terminal.
@@ -149,6 +193,15 @@ function clean(value: unknown): unknown {
 
 const getJson = async (path: string): Promise<Json> =>
   clean(await (await get(path)).json()) as Json;
+
+async function sendJson(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<Json> {
+  const response = await send(method, path, body);
+  return response.status === 204 ? {} : (clean(await response.json()) as Json);
+}
 
 function query(names: Record<string, string | boolean | undefined>): string {
   const params = new URLSearchParams();
@@ -830,6 +883,267 @@ async function hosts() {
   }
 }
 
+const list = (value: string) =>
+  value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+function count(flag: string): number | undefined {
+  const value = opts[flag as keyof typeof opts];
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n <= 0)
+    fail(`--${flag} must be a positive whole number`);
+  return n;
+}
+
+/** Seconds in "30d", "12h", "90m", or "45s". */
+function duration(text: string): number {
+  const match = /^(\d+)\s*([smhdw])$/.exec(text.trim());
+  if (!match)
+    return fail(
+      `cannot read duration ${text}; use a form such as 30d, 12h, or 90m`,
+    );
+  const unit = { s: 1, m: 60, h: 3600, d: 86_400, w: 604_800 }[match[2] as "s"];
+  return Number(match[1]) * unit;
+}
+
+/** Applies the limit flags to a scope; --clear removes fields first. */
+function scopeFrom(current: Json | null): Json | null {
+  const scope: Json = { ...(current ?? {}) };
+  for (const field of opts.clear ? list(opts.clear) : []) delete scope[field];
+  if (opts.models) scope.models = list(opts.models);
+  if (opts.upstreams) scope.upstreams = list(opts.upstreams);
+  if (opts.endpoints) scope.endpoints = list(opts.endpoints);
+  if (opts.ips) scope.ips = list(opts.ips);
+  if (opts.host) scope.host = opts.host;
+  const rpm = count("rpm");
+  if (rpm) scope.rpm = rpm;
+  const maxOutput = count("max-output");
+  if (maxOutput) scope.maxOutputTokens = maxOutput;
+  const budgetTokens = count("budget-tokens");
+  const budgetRequests = count("budget-requests");
+  if (budgetTokens || budgetRequests || opts.period) {
+    scope.budget = {
+      ...(scope.budget ?? {}),
+      ...(budgetTokens ? { tokens: budgetTokens } : {}),
+      ...(budgetRequests ? { requests: budgetRequests } : {}),
+      period: opts.period ?? scope.budget?.period ?? "month",
+    };
+  }
+  if (opts.observability) scope.observability = true;
+  if (opts.admin) scope.admin = true;
+  return Object.keys(scope).length ? scope : null;
+}
+
+function scopeText(scope: Json | null): string {
+  if (!scope) return dim("unrestricted");
+  const parts: string[] = [];
+  if (scope.admin) parts.push(yellow("admin"));
+  if (scope.observability) parts.push(cyan("reads logs"));
+  if (scope.host) parts.push(`host ${scope.host}`);
+  if (scope.models) parts.push(`models ${scope.models.join(",")}`);
+  if (scope.upstreams) parts.push(`upstreams ${scope.upstreams.join(",")}`);
+  if (scope.endpoints) parts.push(`endpoints ${scope.endpoints.join(",")}`);
+  if (scope.rpm) parts.push(`${scope.rpm} rpm`);
+  if (scope.maxOutputTokens) parts.push(`≤${num(scope.maxOutputTokens)} out`);
+  if (scope.budget) {
+    const b = scope.budget;
+    const caps = [
+      b.tokens ? `${num(b.tokens)} tok` : "",
+      b.requests ? `${num(b.requests)} req` : "",
+    ].filter(Boolean);
+    parts.push(`${caps.join(" + ")}/${b.period}`);
+  }
+  if (scope.ips) parts.push(`ips ${scope.ips.join(",")}`);
+  return parts.join(" · ") || dim("unrestricted");
+}
+
+async function findToken(ref: string): Promise<Json> {
+  const tokens = (await getJson("/api/tokens")).tokens as Json[];
+  const exact = tokens.find((t) => t.id === ref);
+  if (exact) return exact;
+  const matches = tokens.filter(
+    (t) => t.name === ref || String(t.id).startsWith(ref),
+  );
+  if (matches.length === 1) return matches[0] as Json;
+  if (matches.length === 0) return fail(`no token matches ${ref}`);
+  return fail(
+    `${ref} matches ${matches.length} tokens; use the id:\n${matches.map((t) => `  ${t.id}  ${t.name}`).join("\n")}`,
+  );
+}
+
+function expiryText(expiresAt: number | null): string {
+  if (!expiresAt) return "never expires";
+  return expiresAt < Date.now()
+    ? `expired ${time(expiresAt)}`
+    : `expires ${time(expiresAt)}`;
+}
+
+async function tokens(action: string | undefined, ref: string | undefined) {
+  const id = async () =>
+    (await findToken(ref ?? fail(`usage: gw tokens ${action} <token>`))).id;
+  switch (action) {
+    case undefined:
+    case "list": {
+      const all = (await getJson("/api/tokens")).tokens as Json[];
+      if (opts.json) return print(all);
+      const shown = opts.all ? all : all.filter((t) => t.status === "active");
+      if (!shown.length) return console.log(dim("No active tokens."));
+      table(
+        shown.map((t) => [
+          dim(String(t.id)),
+          bold(String(t.name)),
+          t.status === "active" ? green("active") : red(String(t.status)),
+          t.kind === "short_lived" ? dim("short-lived") : "",
+          t.lastUsedAt ? `used ${time(t.lastUsedAt)}` : dim("never used"),
+          expiryText(t.expiresAt),
+          scopeText(t.scope),
+        ]),
+      );
+      const hidden = all.length - shown.length;
+      if (hidden)
+        console.log(
+          dim(`\n${hidden} revoked or expired; pass --all to list them.`),
+        );
+      return;
+    }
+    case "create": {
+      const name = ref ?? fail("usage: gw tokens create <name> [limits]");
+      const created = await sendJson("POST", "/api/tokens", {
+        name,
+        scope: scopeFrom(null),
+        ...(opts.expires && opts.expires !== "never"
+          ? { expiresInSeconds: duration(opts.expires) }
+          : {}),
+      });
+      if (opts.json) return print(created);
+      console.log(
+        `${green("Created")} ${bold(name)} ${dim(created.tokenInfo.id)}`,
+      );
+      console.log(
+        `  ${scopeText(created.tokenInfo.scope)} · ${expiryText(created.tokenInfo.expiresAt)}`,
+      );
+      console.log(`\n${created.token}\n`);
+      console.log(dim("Copy the key now; the gateway does not show it again."));
+      return;
+    }
+    case "edit": {
+      const current = await findToken(
+        ref ?? fail("usage: gw tokens edit <token> [changes]"),
+      );
+      const body: Json = {};
+      if (opts.name) body.name = opts.name;
+      const scope = scopeFrom(current.scope);
+      if (JSON.stringify(scope) !== JSON.stringify(current.scope ?? null))
+        body.scope = scope;
+      if (opts.expires) {
+        body.expiresAt =
+          opts.expires === "never"
+            ? null
+            : Date.now() + duration(opts.expires) * 1000;
+      }
+      if (!Object.keys(body).length)
+        fail(
+          "nothing to change; pass --name, limit flags, --clear, or --expires",
+        );
+      const { token } = await sendJson(
+        "PATCH",
+        `/api/tokens/${encodeURIComponent(current.id)}`,
+        body,
+      );
+      if (opts.json) return print(token);
+      console.log(`${green("Updated")} ${bold(token.name)} ${dim(token.id)}`);
+      console.log(
+        `  ${scopeText(token.scope)} · ${expiryText(token.expiresAt)}`,
+      );
+      return;
+    }
+    case "revoke":
+    case "restore": {
+      const { token } = await sendJson(
+        "PATCH",
+        `/api/tokens/${encodeURIComponent(await id())}`,
+        {
+          revoked: action === "revoke",
+        },
+      );
+      if (opts.json) return print(token);
+      return console.log(
+        `${action === "revoke" ? red("Revoked") : green("Restored")} ${bold(token.name)} ${dim(token.id)}`,
+      );
+    }
+    case "delete": {
+      const tokenId = await id();
+      await sendJson("DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
+      return console.log(`${red("Deleted")} ${dim(tokenId)}`);
+    }
+    default:
+      fail(`unknown tokens action ${action}. Run gw --help.`);
+  }
+}
+
+async function prices(action: string | undefined, args: string[]) {
+  const current = (await getJson("/api/prices")).prices as Json;
+  const save = async (next: Json) =>
+    (await sendJson("PUT", "/api/prices", { prices: next })).prices as Json;
+  const rate = (text: string | undefined, label: string) => {
+    const n = Number(text);
+    if (text === undefined || !Number.isFinite(n) || n < 0)
+      fail(`${label} must be a number of dollars, such as 10 or 0.5`);
+    return n;
+  };
+  let result = current;
+  switch (action) {
+    case undefined:
+    case "list":
+      break;
+    case "set": {
+      const [model, input, output, cached] = args;
+      if (!model)
+        fail("usage: gw prices set <model> <input> <output> [cached]");
+      const inputRate = rate(input, "input");
+      result = await save({
+        ...current,
+        [model]: {
+          input: inputRate,
+          output: rate(output, "output"),
+          cached: cached === undefined ? inputRate : rate(cached, "cached"),
+        },
+      });
+      break;
+    }
+    case "rm": {
+      const model = args[0] ?? fail("usage: gw prices rm <model>");
+      if (!(model in current)) fail(`${model} has no price`);
+      const { [model]: _removed, ...rest } = current;
+      result = await save(rest);
+      break;
+    }
+    default:
+      fail(`unknown prices action ${action}. Run gw --help.`);
+  }
+  if (opts.json) return print(result);
+  const used = (
+    (await getJson("/api/stats?range=30d&limit=1")).models as Json[]
+  ).map((m) => String(m.key));
+  const rows = Object.entries(result).map(([model, p]) => [
+    bold(model),
+    `in $${p.input}`,
+    `cached $${p.cached}`,
+    `out $${p.output}`,
+    dim("per 1M tokens"),
+  ]);
+  for (const model of used) {
+    if (!(model in result) && model !== "null")
+      rows.push([model, dim("no price"), "", "", ""]);
+  }
+  if (!rows.length)
+    return console.log(dim("No prices set and no traffic in 30 days."));
+  table(rows);
+}
+
 async function login() {
   const chunks: Buffer[] = [];
   if (process.stdin.isTTY)
@@ -879,8 +1193,21 @@ async function main() {
       return audio(need("request-id"), args[1]);
     case "api": {
       const path = need("path");
-      return print(await getJson(path.startsWith("/") ? path : `/${path}`));
+      const body = opts.data === undefined ? undefined : JSON.parse(opts.data);
+      return print(
+        await sendJson(
+          (opts.method ?? (body === undefined ? "GET" : "POST")).toUpperCase(),
+          path.startsWith("/") ? path : `/${path}`,
+          body,
+        ),
+      );
     }
+    case "tokens":
+    case "token":
+      return tokens(args[0], args[1]);
+    case "prices":
+    case "price":
+      return prices(args[0], args.slice(1));
     case "login":
       return login();
     case "hosts":
@@ -889,7 +1216,15 @@ async function main() {
       return args[0] === "login" ? agentLogin() : agent();
     case "whoami": {
       await getJson("/api/traces?limit=1");
-      return console.log(`${BASE}: token works and can read logs`);
+      const admin = await fetch(`${BASE}/api/prices`, {
+        headers: { authorization: `Bearer ${token()}` },
+      }).then(
+        (r) => r.ok,
+        () => false,
+      );
+      return console.log(
+        `${BASE}: token works, can read logs, and ${admin ? "can manage tokens and prices" : "cannot manage tokens or prices (no admin access)"}`,
+      );
     }
     default:
       fail(`unknown command ${command}. Run gw --help.`);

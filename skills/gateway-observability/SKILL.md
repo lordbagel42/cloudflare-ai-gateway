@@ -11,7 +11,7 @@ ai.raygen.dev records every request it proxies: status, latency, time to first t
 ## Setup
 
 1. If `gw` is missing, install it (needs Node 18+): `curl -fsSL https://ai.raygen.dev/install.sh | sh`, then make sure `~/.local/bin` is on PATH.
-2. `gw` reads its key from `GW_TOKEN` (set from Amp secrets in orbs) or `~/.config/gw/token` (saved by `echo <key> | gw login`). Check it with `gw whoami`. A 403 means the key lacks log access; ask raygen for one, never print or commit a key.
+2. `gw` reads its key from `GW_TOKEN` (set from Amp secrets in orbs) or `~/.config/gw/token` (saved by `echo <key> | gw login`). Check it with `gw whoami`. A 403 means the key lacks log access; ask raygen for one, never print or commit a key. A key with admin access can also run `gw tokens` and `gw prices`; only change keys or prices when asked.
 3. Without a shell, the same data is on the MCP server `https://ai.raygen.dev/mcp` (Streamable HTTP, `Authorization: Bearer <key>`), with tools `search_logs`, `get_request`, `list_runs`, `get_run`, `list_traces`, `get_trace`, `get_stats`, `get_live_metrics`, `get_host_metrics`, and `get_audio`.
 
 ## Find the evidence
