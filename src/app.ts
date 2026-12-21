@@ -75,6 +75,7 @@ import {
 } from "./proxy";
 import { collectPayload, collectRun, collectRuns } from "./runs";
 import {
+  canAdminister,
   canObserve,
   ipAllowed,
   modelVisible,
@@ -218,6 +219,31 @@ async function requireObserver(env: Env, request: Request): Promise<void> {
     return;
   }
   await requireSession(env, request);
+}
+
+/**
+ * Management access to tokens and prices: a dashboard session, or an API key
+ * granted scope.admin (gw tokens, gw prices). Returns the acting user.
+ */
+async function requireAdmin(env: Env, request: Request): Promise<string> {
+  if (extractApiKey(request.headers)) {
+    const auth = await getApiKeyAuth(env, request);
+    if (!auth) {
+      throw new HttpError(401, "Invalid or missing API key", {
+        code: "invalid_api_key",
+      });
+    }
+    if (!canAdminister(auth.scopes)) {
+      throw new HttpError(
+        403,
+        "This API key cannot manage the gateway; grant it admin access",
+        { code: "admin_not_allowed" },
+      );
+    }
+    assertIpAllowed(auth.scopes, request);
+    return auth.userId;
+  }
+  return (await requireSession(env, request)).user.id;
 }
 
 async function requireProxyAuth(
@@ -583,7 +609,7 @@ add("delete", "/api/auth/passkeys/:id", async ({ request, params }) => {
 // Tokens
 add("get", "/api/tokens", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireAdmin(env, request);
   const rows = await listTokens(env);
   const tokens = rows.map(tokenInfo);
   // Budget usage for the current window of each budgeted token.
@@ -605,7 +631,7 @@ add("get", "/api/tokens", async ({ request }) => {
 });
 add("post", "/api/tokens", async ({ request }) => {
   const env = appEnv(request);
-  const session = await requireSession(env, request);
+  const userId = await requireAdmin(env, request);
   const body = await readJsonObject(request);
   const name =
     stringField(body, "name", { required: true, maxLength: 64 }) ?? "";
@@ -619,7 +645,7 @@ add("post", "/api/tokens", async ({ request }) => {
     }
     expiresAt = Date.now() + Math.min(seconds, 10 * 365 * 86_400) * 1000;
   }
-  const created = await createApiToken(env, session.user.id, {
+  const created = await createApiToken(env, userId, {
     name,
     expiresAt,
     kind: "standard",
@@ -629,7 +655,7 @@ add("post", "/api/tokens", async ({ request }) => {
 });
 add("patch", "/api/tokens/:id", async ({ request, params }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireAdmin(env, request);
   const body = await readJsonObject(request);
   const fields: Parameters<typeof updateToken>[2] = {};
   const name = stringField(body, "name", { maxLength: 64 });
@@ -681,7 +707,7 @@ add("patch", "/api/tokens/:id", async ({ request, params }) => {
 });
 add("delete", "/api/tokens/:id", async ({ request, params }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireAdmin(env, request);
   const deleted = await deleteToken(env, params.id ?? "");
   if (!deleted) {
     throw new HttpError(404, "Token not found", { code: "token_not_found" });
@@ -878,12 +904,12 @@ add("post", "/api/admin/import", async ({ request }) => {
 });
 add("get", "/api/prices", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireAdmin(env, request);
   return jsonResponse({ prices: await getPrices(env) });
 });
 add("put", "/api/prices", async ({ request }) => {
   const env = appEnv(request);
-  await requireSession(env, request);
+  await requireAdmin(env, request);
   assertSameOrigin(request);
   const body = await readJsonObject(request);
   const input = body.prices;

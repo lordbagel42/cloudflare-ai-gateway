@@ -44,6 +44,11 @@ export interface TokenScope {
    */
   observability?: boolean;
   /**
+   * A grant: lets the key manage the gateway like the dashboard does, such as
+   * API tokens and prices (gw tokens, gw prices). Includes observability.
+   */
+  admin?: boolean;
+  /**
    * A grant: lets the key report system metrics (gw agent) as this host.
    */
   host?: string;
@@ -143,6 +148,12 @@ export function parseScope(input: unknown): TokenScope | null {
     }
     if (raw.observability) scope.observability = true;
   }
+  if (raw.admin != null) {
+    if (typeof raw.admin !== "boolean") {
+      invalid("scope.admin must be true or false");
+    }
+    if (raw.admin) scope.admin = true;
+  }
   if (raw.host != null && raw.host !== "") {
     if (typeof raw.host !== "string" || !HOST_NAME.test(raw.host)) {
       invalid(
@@ -154,7 +165,6 @@ export function parseScope(input: unknown): TokenScope | null {
   return Object.keys(scope).length > 0 ? scope : null;
 }
 
-/** True when the key or the key that minted it may read observability data. */
 /**
  * True when the key may read logs. Unlike the limits, this grants access, so
  * a short-lived token needs it in its own scope and in its parent's.
@@ -162,8 +172,13 @@ export function parseScope(input: unknown): TokenScope | null {
 export function canObserve(scopes: OwnedScope[]): boolean {
   return (
     scopes.length > 0 &&
-    scopes.every(({ scope }) => scope.observability === true)
+    scopes.every(({ scope }) => scope.observability === true || scope.admin)
   );
+}
+
+/** True when the key may manage tokens and prices; checked like canObserve. */
+export function canAdminister(scopes: OwnedScope[]): boolean {
+  return scopes.length > 0 && scopes.every(({ scope }) => scope.admin === true);
 }
 
 /**

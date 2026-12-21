@@ -38,6 +38,8 @@ const inferenceSecurity = [{ bearerAuth: [] }, { apiKeyAuth: [] }];
 const sessionSecurity = [{ cookieAuth: [] }];
 // Read-only observability routes also accept an API key with scope.observability.
 const observerSecurity = [...sessionSecurity, ...inferenceSecurity];
+// Token and price management also accepts an API key with scope.admin.
+const adminSecurity = observerSecurity;
 
 export const openApiSpec = {
   openapi: "3.1.0",
@@ -241,6 +243,11 @@ export const openApiSpec = {
             type: "boolean",
             description:
               "Lets this key read logs, runs, traces, stats, live metrics, stored audio, and the /mcp server. Captured prompts and audio are included.",
+          },
+          admin: {
+            type: "boolean",
+            description:
+              "Lets this key manage API tokens and prices (/api/tokens, /api/prices), as the gw CLI does, and grants observability. Treat it like the owner's password.",
           },
         },
       },
@@ -1184,7 +1191,7 @@ export const openApiSpec = {
       get: {
         tags: ["Tokens"],
         summary: "List API tokens",
-        security: sessionSecurity,
+        security: adminSecurity,
         responses: {
           "200": jsonResponse("Tokens", {
             type: "object",
@@ -1201,7 +1208,7 @@ export const openApiSpec = {
       post: {
         tags: ["Tokens"],
         summary: "Create an API token",
-        security: sessionSecurity,
+        security: adminSecurity,
         requestBody: jsonBody({
           type: "object",
           properties: {
@@ -1226,7 +1233,7 @@ export const openApiSpec = {
       patch: {
         tags: ["Tokens"],
         summary: "Rename, revoke, rescope, or change the expiry of a token",
-        security: sessionSecurity,
+        security: adminSecurity,
         parameters: [
           {
             name: "id",
@@ -1264,7 +1271,7 @@ export const openApiSpec = {
       delete: {
         tags: ["Tokens"],
         summary: "Delete a token",
-        security: sessionSecurity,
+        security: adminSecurity,
         parameters: [
           {
             name: "id",
@@ -1375,7 +1382,7 @@ export const openApiSpec = {
       get: {
         tags: ["Analytics"],
         summary: "Per-model prices used for the cost equivalent",
-        security: sessionSecurity,
+        security: adminSecurity,
         responses: {
           "200": jsonResponse("Prices", {
             $ref: "#/components/schemas/Prices",
@@ -1386,7 +1393,7 @@ export const openApiSpec = {
       put: {
         tags: ["Analytics"],
         summary: "Replace per-model prices (USD per million tokens)",
-        security: sessionSecurity,
+        security: adminSecurity,
         requestBody: jsonBody({ $ref: "#/components/schemas/Prices" }),
         responses: {
           "200": jsonResponse("Prices", {

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { HttpError } from "../src/http";
 import {
   assertScopes,
+  canAdminister,
+  canObserve,
   clampOutput,
   ipAllowed,
   type OwnedScope,
@@ -49,6 +51,30 @@ describe("token scopes", () => {
     expect(denial(scopes, { endpoint: "native" })).toBe(
       "403 endpoint_not_allowed",
     );
+  });
+
+  it("grants admin only when every key in the chain has it", () => {
+    const admin = { keyId: "parent", scope: { admin: true } };
+    expect(canAdminister([admin])).toBe(true);
+    expect(canObserve([admin])).toBe(true);
+    // A short-lived child cannot claim admin its parent lacks, and a plain
+    // child of an admin key gets nothing.
+    expect(
+      canAdminister([
+        { keyId: "child", scope: { admin: true } },
+        { keyId: "parent", scope: { observability: true } },
+      ]),
+    ).toBe(false);
+    expect(canAdminister([{ keyId: "child", scope: {} }, admin])).toBe(false);
+    expect(canObserve([{ keyId: "k", scope: { observability: true } }])).toBe(
+      true,
+    );
+    expect(
+      canAdminister([{ keyId: "k", scope: { observability: true } }]),
+    ).toBe(false);
+    expect(canAdminister([])).toBe(false);
+    expect(parseScope({ admin: true })).toEqual({ admin: true });
+    expect(() => parseScope({ admin: "yes" })).toThrow(HttpError);
   });
 
   it("matches client IPs exactly or by IPv4 CIDR", () => {
