@@ -383,6 +383,8 @@ export class StreamMeter {
   responseBytes = 0;
   audioSeconds?: number;
   reasoned = false;
+  /** The stream's closing "[DONE]" arrived. */
+  done = false;
   /** Streamed tool calls keyed by choice and tool index. */
   private tools = new Map<string, string>();
   private decoder = new TextDecoder();
@@ -446,6 +448,7 @@ export class StreamMeter {
     const trimmed = line.trim();
     if (!trimmed.startsWith("data:")) return;
     const payload = trimmed.slice(5).trim();
+    if (payload === "[DONE]") this.done = true;
     if (!payload || payload === "[DONE]") return;
     // Most events are one token of text; parse only those that can carry
     // something the meter has not seen yet.

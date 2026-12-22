@@ -269,8 +269,22 @@ async function sendUpstream(
   path: string,
   init: RequestInit & { headers: Headers },
 ): Promise<Response> {
+  const abort = new AbortController();
+  base.upstreamAbort = abort;
+  init.signal = abort.signal;
+  const { signal } = base.request;
+  if (signal.aborted) abort.abort();
+  signal.addEventListener("abort", () => {
+    // A metered stream is stopped by its meter, after it saved what arrived.
+    if (!base.metered) abort.abort();
+  });
+  // Keeps this invocation alive, so a client that leaves before the first
+  // byte still gets its abort handled and logged.
+  let settle = () => {};
+  base.waitUntil(new Promise<void>((resolve) => (settle = resolve)));
   const trace = traceOf(base.request);
-  if (!trace) return fetchUpstream(base.env, base.upstream, path, init);
+  if (!trace)
+    return fetchUpstream(base.env, base.upstream, path, init).finally(settle);
   const span = trace.open("upstream.request", {
     "gateway.upstream": base.upstream.name,
     "url.path": path.split("?")[0] ?? path,
@@ -288,6 +302,8 @@ async function sendUpstream(
   } catch (error) {
     trace.close(span, error);
     throw error;
+  } finally {
+    settle();
   }
 }
 
@@ -403,6 +419,10 @@ interface FinalizeArgs {
   /** Open span covering the upstream response body, closed on finalize. */
   bodySpan?: Span;
   audio?: StoredAudio[];
+  /** Stops the upstream; fires when the client disconnects, see relayResponse. */
+  upstreamAbort?: AbortController;
+  /** meterEventStream reads the response and stops the upstream itself. */
+  metered?: boolean;
 }
 
 type BaseFinalizeArgs = Omit<
@@ -496,6 +516,18 @@ function finalizeRequest(args: FinalizeArgs): void {
 
 function upstreamFailure(base: BaseFinalizeArgs, error: unknown): Response {
   const message = error instanceof Error ? error.message : String(error);
+  if (base.request.signal.aborted) {
+    if (base.record !== false) {
+      finalizeRequest({
+        ...base,
+        status: 499,
+        errorType: "client_aborted",
+        responseBytes: 0,
+        meter: EMPTY_METER,
+      });
+    }
+    return new Response(null, { status: 499 });
+  }
   const status = /abort|timeout/i.test(message) ? 504 : 502;
   if (base.record !== false) {
     finalizeRequest({
@@ -566,8 +598,15 @@ async function relayResponse(
     // metered and captured once at the end: handling each token in JS cost
     // ~0.2 ms, which a long reasoning stream turned into seconds of CPU.
     const [client, metered] = response.body.tee();
-    base.waitUntil(meterEventStream(base, response.status, metered));
-    return new Response(client, { status: response.status, headers });
+    base.metered = true;
+    // The runtime does not report a disconnect while waitUntil reads one
+    // branch of a tee, but this native pipe fails when the client is gone.
+    const relay = new IdentityTransformStream();
+    const gone = new Promise<void>((resolve) => {
+      client.pipeTo(relay.writable).catch(() => resolve());
+    });
+    base.waitUntil(meterEventStream(base, response.status, metered, gone));
+    return new Response(relay.readable, { status: response.status, headers });
   }
 
   let body: ArrayBuffer;
@@ -636,10 +675,14 @@ const IDLE_MARK = Symbol("idle");
 const IDLE = () =>
   new Promise<typeof IDLE_MARK>((resolve) => setTimeout(resolve, 0, IDLE_MARK));
 
+const endsStream = (chunk?: Uint8Array) =>
+  new TextDecoder().decode(chunk?.subarray(-16)).trimEnd().endsWith("[DONE]");
+
 async function meterEventStream(
   base: BaseFinalizeArgs,
   status: number,
   body: ReadableStream<Uint8Array>,
+  gone: Promise<void>,
 ): Promise<void> {
   const meter = new StreamMeter();
   const elapsed = () => Math.round(performance.now() - base.startedAt);
@@ -648,29 +691,59 @@ async function meterEventStream(
   // every token as it arrives cost seconds of CPU on long streams.
   const chunks: Uint8Array[] = [];
   let size = 0;
+  // Once the client is gone the runtime allows this task 30 s, and a model
+  // can take longer to finish. Waiting for it lost the whole log entry.
+  let left = false;
+  let wake = () => {};
+  gone.then(() => {
+    left = true;
+    wake();
+  });
+  // A new promise per wait: racing the one long-lived promise again and again
+  // would keep every race of a long stream in memory.
+  const untilGone = () =>
+    new Promise<void>((resolve) => {
+      if (left) resolve();
+      else wake = resolve;
+    });
+  let ended = false;
   try {
     const reader = body.getReader();
     // The first chunk is awaited directly so time to first token is exact.
     let pending = reader.read();
-    await pending;
-    meter.ttftMs = elapsed();
+    const first = await Promise.race([pending, untilGone()]);
+    if (first) meter.ttftMs = elapsed();
     for (;;) {
       // Waking once per token is what costs CPU, so when nothing is queued
       // the meter sleeps and lets the tee buffer chunks, then drains them.
       let next = await Promise.race([pending, IDLE()]);
       if (next === IDLE_MARK) {
-        await new Promise((resolve) => setTimeout(resolve, METER_BATCH_MS));
-        next = await pending;
+        // The answer is complete even when the host keeps the socket open.
+        if (left || endsStream(chunks.at(-1))) break;
+        await Promise.race([
+          new Promise((resolve) => setTimeout(resolve, METER_BATCH_MS)),
+          untilGone(),
+        ]);
+        const more = await Promise.race([pending, untilGone()]);
+        if (!more) continue;
+        next = more;
       }
       const { done, value } = next as ReadableStreamReadResult<Uint8Array>;
-      if (done) break;
+      if (done) {
+        ended = true;
+        break;
+      }
       chunks.push(value);
       size += value.byteLength;
       pending = reader.read();
     }
   } catch {
-    errorType = base.request.signal.aborted ? "client_aborted" : "stream_error";
+    errorType = base.upstreamAbort?.signal.aborted
+      ? "client_aborted"
+      : "stream_error";
   }
+  // Only then: a slow client can still be reading what this meter has read.
+  if (left) base.upstreamAbort?.abort();
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) {
@@ -678,6 +751,8 @@ async function meterEventStream(
     offset += chunk.byteLength;
   }
   meter.push(bytes, elapsed());
+  // Clients may hang up as soon as they have the whole answer.
+  if (!ended && !errorType && !meter.done) errorType = "client_aborted";
   // One decode of the whole stream for the run capture, at the end.
   const captured = bodyText(bytes.buffer, "text/event-stream");
   // Batched reads notice the end up to METER_BATCH_MS late; llama.cpp's own
@@ -794,7 +869,6 @@ export async function proxyJsonInference(
       method: "POST",
       headers,
       body: forwarded,
-      signal: request.signal,
     });
   } catch (error) {
     return upstreamFailure(base, error);
@@ -891,7 +965,6 @@ export async function proxyMultipartAudio(
       method: "POST",
       headers,
       body: raw,
-      signal: request.signal,
     });
   } catch (error) {
     return upstreamFailure(base, error);
@@ -978,7 +1051,6 @@ export async function proxyNative(
       method,
       headers,
       body,
-      signal: request.signal,
     });
   } catch (error) {
     return upstreamFailure(base, error);
