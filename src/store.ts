@@ -1,5 +1,6 @@
 import type { RequestRecord } from "./analytics";
 import type { Env } from "./env";
+import { isHiddenRunWith, purgeRunWith } from "./hidden";
 import { HOST_RETENTION_MS } from "./hosts";
 import { type SqlExec, sqlExec } from "./pg";
 import { insertRecord, type Price, storeBodies } from "./stats";
@@ -38,6 +39,12 @@ export async function storeRequest(
       ? storeBodies(bucket, record.requestId, record.capture)
       : undefined,
   ]);
+  // A hidden request can arrive while earlier requests of its run are still
+  // finishing; remove those too so the thread keeps no logs.
+  if (record.run && (await isHiddenRunWith(exec, record.run, record.keyId))) {
+    await purgeRunWith(exec, bucket, record.run, record.keyId);
+    return;
+  }
   const now = Date.now();
   if (now - lastPrune > PRUNE_EVERY_MS) {
     lastPrune = now;

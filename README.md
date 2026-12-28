@@ -431,6 +431,16 @@ Records go to:
   tokens/sec, request/response bytes, audio seconds).
 - Structured JSON console logs (`event: "request"`).
 
+Put `[hidden]` anywhere in a chat or Responses prompt, or prefix its reasoning
+effort with `hidden-` (for example `hidden-high`), to hide the thread. The
+gateway removes `[hidden]` and the `hidden-` prefix before forwarding but keeps
+nothing for that run: no console line, Analytics Engine point, Postgres row or span,
+captured body, or audio. It also deletes what was already stored for the run,
+and remembers only a SHA-256 hash of the run key so later turns stay hidden.
+Hiding a parent session also hides its subagent sessions; hiding a subagent
+leaves its parent and siblings alone. Console lines and Analytics Engine points
+already emitted for earlier turns cannot be recalled.
+
 ## Agent Runs
 
 The Agent Runs tab works like Vercel's Agent Runs: a run is one agent session,

@@ -67,6 +67,8 @@ export class Trace {
   private rootEvents: SpanEvent[] = [];
   requestId: string | null = null;
   recorded = false;
+  /** This request's thread must leave no logs or spans. */
+  hidden = false;
 
   constructor(traceparent: string | null) {
     const match = traceparent ? TRACEPARENT.exec(traceparent.trim()) : null;

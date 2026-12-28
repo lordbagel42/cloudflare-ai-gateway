@@ -372,7 +372,11 @@ CREATE TABLE IF NOT EXISTS rate_hits (
   key_id TEXT NOT NULL,
   ts BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS rate_hits_key ON rate_hits (key_id, ts);`;
+CREATE INDEX IF NOT EXISTS rate_hits_key ON rate_hits (key_id, ts);
+CREATE TABLE IF NOT EXISTS hidden_threads (
+  key_hash TEXT PRIMARY KEY,
+  ts BIGINT NOT NULL
+);`;
 
 /** USD per million tokens; cached input is billed at its own rate. */
 export interface Price {
@@ -422,7 +426,7 @@ export type BodyReader = (
   part: BodyPart,
 ) => Promise<string | null>;
 
-const bodyKey = (requestId: string) => `bodies/${requestId}`;
+export const bodyKey = (requestId: string) => `bodies/${requestId}`;
 
 /**
  * Writes a request's captured headers and bodies to R2 as one object. Bodies

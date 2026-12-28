@@ -15,6 +15,13 @@ import {
 } from "./audio";
 import { clientLabel, randomId } from "./crypto";
 import type { Env, UpstreamConfig } from "./env";
+import {
+  hasHiddenMarker,
+  isHiddenRun,
+  markHiddenRun,
+  stripHiddenEffort,
+  stripHiddenMarker,
+} from "./hidden";
 import { HttpError, jsonResponse } from "./http";
 import { identifyRun } from "./runs";
 import {
@@ -225,7 +232,7 @@ function traced<T>(
   attributes?: Span["attributes"],
 ): Promise<T> {
   const trace = traceOf(request);
-  return trace ? trace.span(name, fn, attributes) : fn(null);
+  return trace && !trace.hidden ? trace.span(name, fn, attributes) : fn(null);
 }
 
 /** Joins this request's trace and returns it, if the request is traced. */
@@ -283,7 +290,7 @@ async function sendUpstream(
   let settle = () => {};
   base.waitUntil(new Promise<void>((resolve) => (settle = resolve)));
   const trace = traceOf(base.request);
-  if (!trace)
+  if (!trace || base.hidden || trace.hidden)
     return fetchUpstream(base.env, base.upstream, path, init).finally(settle);
   const span = trace.open("upstream.request", {
     "gateway.upstream": base.upstream.name,
@@ -409,6 +416,8 @@ interface FinalizeArgs {
   meter: MeterResult;
   authKind: string;
   record?: boolean;
+  /** This request's thread keeps no logs, spans, captures, or audio. */
+  hidden?: boolean;
   facts?: RequestFacts;
   run?: RunInfo | null;
   capture?: RequestCapture;
@@ -436,9 +445,16 @@ type BaseFinalizeArgs = Omit<
 >;
 
 function finalizeRequest(args: FinalizeArgs): void {
+  const trace = traceOf(args.request);
+  if (args.hidden || trace?.hidden) {
+    if (trace) {
+      trace.recorded = true;
+      trace.requestId = args.requestId;
+    }
+    return;
+  }
   const ms =
     args.ms ?? Math.max(0, Math.round(performance.now() - args.startedAt));
-  const trace = traceOf(args.request);
   let spans: Span[] | undefined;
   if (trace && !trace.recorded) {
     trace.recorded = true;
@@ -516,6 +532,8 @@ function finalizeRequest(args: FinalizeArgs): void {
 
 function upstreamFailure(base: BaseFinalizeArgs, error: unknown): Response {
   const message = error instanceof Error ? error.message : String(error);
+  const trace = traceOf(base.request);
+  const hidden = base.hidden === true || trace?.hidden === true;
   if (base.request.signal.aborted) {
     if (base.record !== false) {
       finalizeRequest({
@@ -539,15 +557,17 @@ function upstreamFailure(base: BaseFinalizeArgs, error: unknown): Response {
       responseBody: `[gateway] ${message}`,
     });
   }
-  console.error(
-    JSON.stringify({
-      level: "error",
-      message: "Upstream request failed",
-      requestId: base.requestId,
-      upstream: base.upstream.name,
-      error: message,
-    }),
-  );
+  if (!hidden) {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        message: "Upstream request failed",
+        requestId: base.requestId,
+        upstream: base.upstream.name,
+        error: message,
+      }),
+    );
+  }
   return jsonResponse(
     {
       error: {
@@ -563,9 +583,7 @@ function upstreamFailure(base: BaseFinalizeArgs, error: unknown): Response {
     {
       "x-gateway-request-id": base.requestId,
       "x-gateway-upstream": base.upstream.name,
-      ...(traceOf(base.request)
-        ? { "x-gateway-trace-id": traceOf(base.request)?.traceId ?? "" }
-        : {}),
+      ...(trace && !hidden ? { "x-gateway-trace-id": trace.traceId } : {}),
     },
   );
 }
@@ -581,7 +599,7 @@ async function relayResponse(
     base.upstream.name,
   );
   const trace = traceOf(base.request);
-  if (trace) {
+  if (trace && !base.hidden && !trace.hidden) {
     headers.set("x-gateway-trace-id", trace.traceId);
     headers.set("traceparent", trace.traceparent());
   }
@@ -785,7 +803,7 @@ export async function proxyJsonInference(
 ): Promise<Response> {
   const requestId = randomId("req");
   const startedAt = performance.now();
-  joinTrace(request, requestId, kind);
+  const trace = joinTrace(request, requestId, kind);
   const lengthHeader = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(lengthHeader) && lengthHeader > MAX_JSON_BYTES) {
     throw new HttpError(413, "Request body is too large", {
@@ -793,6 +811,8 @@ export async function proxyJsonInference(
     });
   }
   const text = await request.text();
+  let hidden = hasHiddenMarker(text);
+  if (hidden && trace) trace.hidden = true;
   if (new TextEncoder().encode(text).byteLength > MAX_JSON_BYTES) {
     throw new HttpError(413, "Request body is too large", {
       code: "payload_too_large",
@@ -807,6 +827,25 @@ export async function proxyJsonInference(
     body = parsed as Record<string, unknown>;
   } catch {
     throw new HttpError(400, "Request body must be a JSON object");
+  }
+  const strippedEffort = stripHiddenEffort(body);
+  const strippedMarker = stripHiddenMarker(body);
+  const stripped = strippedEffort || strippedMarker;
+  if (stripped) {
+    hidden = true;
+    if (trace) trace.hidden = true;
+  }
+  const run =
+    kind === "chat" || kind === "responses"
+      ? await identifyRun(request, body, auth.tokenId)
+      : null;
+  if (run) {
+    if (hidden) {
+      await markHiddenRun(ctx.env, run, auth.tokenId);
+    } else if (await isHiddenRun(ctx.env, run, auth.tokenId)) {
+      hidden = true;
+      if (trace) trace.hidden = true;
+    }
   }
   const model = typeof body.model === "string" ? body.model : null;
   const stream = body.stream === true;
@@ -827,17 +866,13 @@ export async function proxyJsonInference(
       : kind === "chat" || kind === "completion"
         ? "max_tokens"
         : null;
-  const forwarded =
-    outputField && clampOutput(auth.scopes, body, outputField)
-      ? JSON.stringify(body)
-      : text;
+  const clamped = outputField
+    ? clampOutput(auth.scopes, body, outputField)
+    : false;
+  const forwarded = stripped || clamped ? JSON.stringify(body) : text;
   const requestBytes = new TextEncoder().encode(forwarded).byteLength;
   const headers = gatewayHeaders(request, upstream, requestId);
   headers.set("content-type", "application/json");
-  const run =
-    kind === "chat" || kind === "responses"
-      ? await identifyRun(request, body, auth.tokenId)
-      : null;
   const base: BaseFinalizeArgs = {
     env: ctx.env,
     waitUntil: ctx.waitUntil,
@@ -852,16 +887,20 @@ export async function proxyJsonInference(
     requestBytes,
     startedAt,
     authKind: "api_key",
+    record: !hidden,
+    hidden,
     facts: requestFacts(body),
     run,
-    capture: captureRequest(request, forwarded),
-    audio: storeAudio(
-      ctx.env,
-      ctx.waitUntil,
-      requestId,
-      "request",
-      audioFromJson(forwarded, body),
-    ),
+    capture: hidden ? undefined : captureRequest(request, forwarded),
+    audio: hidden
+      ? undefined
+      : storeAudio(
+          ctx.env,
+          ctx.waitUntil,
+          requestId,
+          "request",
+          audioFromJson(forwarded, body),
+        ),
   };
   let response: Response;
   try {
@@ -873,7 +912,10 @@ export async function proxyJsonInference(
   } catch (error) {
     return upstreamFailure(base, error);
   }
-  return relayResponse(base, response, { parseJson: true, record: true });
+  return relayResponse(base, response, {
+    parseJson: !hidden,
+    record: !hidden,
+  });
 }
 
 export async function proxyMultipartAudio(
@@ -1120,6 +1162,7 @@ export function recordRejected(
 ): string | null {
   const trace = traceOf(request);
   if (!trace || trace.recorded) return trace?.traceId ?? null;
+  if (trace.hidden) return null;
   const requestId = trace.requestId ?? randomId("req");
   trace.event("rejected", { code: error.code, message: error.message });
   finalizeRequest({
